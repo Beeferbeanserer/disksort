@@ -12,7 +12,7 @@ const DIR_WORKERS = 24;
 const STAT_BATCH = 32;
 
 const APP_ID = "disksort";
-const VERSION = "1.0.1";
+const VERSION = "1.0.2";
 const REPO = "Beeferbeanserer/disksort";
 const RELEASES_URL = `https://github.com/${REPO}/releases`;
 const UPDATE_MANIFEST =
@@ -533,6 +533,7 @@ async function openAppWindow(url: string): Promise<void> {
     if (!(await Bun.file(exe).exists())) continue;
     const proc = Bun.spawn([exe, `--app=${url}`, "--window-size=1440,940"], {
       stdio: ["ignore", "ignore", "ignore"],
+      detached: true,
     });
     proc.unref();
     return;
@@ -540,6 +541,7 @@ async function openAppWindow(url: string): Promise<void> {
   const proc = Bun.spawn(["cmd.exe", "/c", "start", "", url], {
     stdio: ["ignore", "ignore", "ignore"],
     windowsHide: true,
+    detached: true,
   });
   proc.unref();
 }
