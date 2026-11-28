@@ -68,25 +68,7 @@ if (existing.exitCode === 0) {
   await $`gh release create ${tag} dist/DiskSort.exe dist/update.json --repo ${REPO} --title ${`DiskSort ${version}`} --notes ${notes}`.quiet();
 }
 
-// Keep the local install on the same build.
-let localNote = "Local install not updated (app is not installed).";
-const installed = join(process.env.LOCALAPPDATA ?? "", "DiskSort", "DiskSort.exe");
-const running = await fetch("http://127.0.0.1:4817/api/version", {
-  signal: AbortSignal.timeout(1200),
-})
-  .then((res) => res.json())
-  .then((data: { app?: string }) => data?.app === "disksort")
-  .catch(() => false);
-
-if (running) {
-  const res = await fetch("http://127.0.0.1:4817/api/update/install", { method: "POST" });
-  const data = (await res.json()) as { version?: string; error?: string };
-  localNote = res.ok
-    ? `Local app updating itself to ${data.version ?? version}.`
-    : `Local app could not self-update: ${data.error ?? res.status}`;
-} else if (await Bun.file(installed).exists()) {
-  await $`powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1`.quiet();
-  localNote = "Local install replaced with the new build.";
-}
-
-console.log(`\nReleased ${tag} (${sha256.slice(0, 12)}…)\n${localNote}`);
+console.log(
+  `\nReleased ${tag} (${sha256.slice(0, 12)}…)\n` +
+    "The installed app only shows the update button - it installs when clicked.",
+);

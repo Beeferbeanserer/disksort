@@ -401,8 +401,11 @@ function paintUpdateStatus(text) {
 function markUpdateReady(latest) {
   paintUpdateStatus(`Version ${updateUI.version} · ${latest} is ready`);
   const install = $("#installUpdate");
+  // The update button takes the Check button's place until it is clicked.
   install.hidden = !updateUI.packaged;
-  install.textContent = `Update to ${latest}`;
+  install.textContent = "Update";
+  install.title = `Install ${latest}`;
+  $("#checkUpdate").hidden = updateUI.packaged;
   $("#settingsDot").hidden = false;
 }
 
@@ -434,6 +437,7 @@ async function checkForUpdates({ manual = false } = {}) {
     } else {
       paintUpdateStatus(`Version ${updateUI.version} · up to date`);
       $("#installUpdate").hidden = true;
+      $("#checkUpdate").hidden = false;
       $("#settingsDot").hidden = true;
       if (manual) toast(data.error ? `Check failed: ${data.error}` : "You’re on the latest version");
     }

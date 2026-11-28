@@ -12,7 +12,7 @@ const DIR_WORKERS = 24;
 const STAT_BATCH = 32;
 
 const APP_ID = "disksort";
-const VERSION = "1.0.2";
+const VERSION = "1.0.3";
 const REPO = "Beeferbeanserer/disksort";
 const RELEASES_URL = `https://github.com/${REPO}/releases`;
 const UPDATE_MANIFEST =
