@@ -12,7 +12,7 @@ const DIR_WORKERS = 24;
 const STAT_BATCH = 32;
 
 const APP_ID = "disksort";
-const VERSION = "1.0.0";
+const VERSION = "1.0.1";
 const REPO = "Beeferbeanserer/disksort";
 const RELEASES_URL = `https://github.com/${REPO}/releases`;
 const UPDATE_MANIFEST =
@@ -506,10 +506,13 @@ async function installUpdate(): Promise<{ version: string }> {
   const script = join(tmpdir(), `disksort-update-${Date.now()}.bat`);
   await writeFile(script, updateScript(staged, target), "utf8");
 
+  // The replacer has to outlive this process, so it must be detached: Bun ends
+  // non-detached children when the parent exits.
   const child = Bun.spawn(["cmd.exe", "/c", script], {
     cwd: tmpdir(),
     stdio: ["ignore", "ignore", "ignore"],
     windowsHide: true,
+    detached: true,
   });
   child.unref();
 
