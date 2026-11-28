@@ -1,0 +1,12 @@
+{
+  "name": "disksort",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "bun server.ts",
+    "dev": "bun --watch server.ts",
+    "build": "bun scripts/build.ts",
+    "release": "bun scripts/release.ts"
+  }
+}
