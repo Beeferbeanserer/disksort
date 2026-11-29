@@ -51,14 +51,14 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.14"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.15"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
         private const int CacheMagic = 0x44534F52; // "DSOR"
         private const int CacheVersion = 2;
         private const int ChildLimit = 5000;
         private const int FileLimit = 2000;
-        /// <summary>Two walkers per logical CPU is plenty; DISKSORT_THREADS overrides it.</summary>
+        /// <summary>One walker per physical core measured fastest; DISKSORT_THREADS overrides it.</summary>
         private static readonly int WorkerCount = WorkerCountFor(Environment.ProcessorCount);
 
         private static int WorkerCountFor(int processors)
@@ -66,7 +66,7 @@ namespace DiskSort
             int requested;
             string raw = Environment.GetEnvironmentVariable("DISKSORT_THREADS");
             if (int.TryParse(raw, out requested) && requested >= 1 && requested <= 64) return requested;
-            return Math.Max(4, Math.Min(24, processors * 2));
+            return Math.Max(4, Math.Min(12, processors / 2));
         }
         private const string AppId = "disksort";
         private const string Repo = "Beeferbeanserer/disksort";
