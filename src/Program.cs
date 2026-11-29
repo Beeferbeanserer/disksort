@@ -50,7 +50,7 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.7"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.8"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
         private const int ChildLimit = 5000;
@@ -115,21 +115,17 @@ namespace DiskSort
 
             if (AlreadyRunning())
             {
-                // After an update the old copy can still be tearing down; only
-                // defer to it if it is still answering a moment later.
-                Thread.Sleep(700);
-                if (AlreadyRunning())
-                {
-                    Log("another instance answered on port " + _port + "; showing its window");
-                    if (!silent) OpenWindow();
-                    return;
-                }
+                Log("another instance answered on port " + _port + "; showing its window");
+                if (!silent) OpenWindow();
+                return;
             }
 
             // The previous process may still hold the socket for a moment after
             // an update, so keep retrying instead of exiting on the first miss.
+            // If another copy turns out to be answering, show its window right away
+            // rather than waiting out the whole retry budget.
             Socket listener = null;
-            for (int attempt = 0; attempt < 120 && listener == null; attempt++)
+            for (int attempt = 0; attempt < 40 && listener == null; attempt++)
             {
                 try
                 {
@@ -138,8 +134,14 @@ namespace DiskSort
                 }
                 catch (Exception error)
                 {
+                    if (attempt % 4 == 0 && AlreadyRunning())
+                    {
+                        Log("another instance answered on port " + _port + " while binding; showing its window");
+                        if (!silent) OpenWindow();
+                        return;
+                    }
                     if (attempt % 20 == 0) Log("port " + _port + " busy (attempt " + (attempt + 1) + "): " + error.Message);
-                    Thread.Sleep(250);
+                    Thread.Sleep(200);
                 }
             }
 
@@ -281,14 +283,32 @@ namespace DiskSort
 
                     using (NetworkStream stream = client.GetStream())
                     {
-                        stream.ReadTimeout = 1200;
+                        stream.ReadTimeout = 500;
                         byte[] request = Encoding.ASCII.GetBytes(
                             "GET /api/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
                         stream.Write(request, 0, request.Length);
+
+                        // Headers and body can arrive in separate reads, so keep reading
+                        // until the body shows up instead of trusting the first packet.
+                        var text = new StringBuilder(512);
                         var buffer = new byte[1024];
-                        int read = stream.Read(buffer, 0, buffer.Length);
-                        string text = Encoding.ASCII.GetString(buffer, 0, read);
-                        return text.IndexOf("\"app\":\"" + AppId + "\"", StringComparison.Ordinal) >= 0;
+                        int deadline = Environment.TickCount + 1500;
+                        while (Environment.TickCount < deadline)
+                        {
+                            int read;
+                            try
+                            {
+                                read = stream.Read(buffer, 0, buffer.Length);
+                            }
+                            catch (IOException)
+                            {
+                                break;
+                            }
+                            if (read <= 0) break;
+                            text.Append(Encoding.ASCII.GetString(buffer, 0, read));
+                            if (text.ToString().IndexOf("\"app\":\"" + AppId + "\"", StringComparison.Ordinal) >= 0) return true;
+                        }
+                        return false;
                     }
                 }
             }
