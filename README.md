@@ -81,9 +81,10 @@ scan streams progress to the page as it goes.
 The **5× faster** chip next to Refresh offers admin mode. Windows only lets Administrators read the
 NTFS master file table — the index where every file name, parent folder and size already lives — so
 with it DiskSort skips the folder-by-folder walk entirely: it reads the table straight off the
-volume, rebuilds the tree from the parent references, and is done. On this PC that took **4–5
-seconds** for 1.5 million files against **10 seconds** for a quiet walk (25–30 s when Windows
-Defender is busy, which is when the gap is widest). It is still read-only.
+volume, rebuilds the tree from the parent references, and is done. For 1.5 million files on this PC
+that takes **about 5 seconds** (4–9 s, depending on how busy the disk is) against **10 seconds** for
+a quiet walk and **25–30 s** while Windows Defender is hammering the drive — which is when the gap
+is widest. It is still read-only.
 
 ![Turning on admin mode](docs/ui-admin.png)
 
