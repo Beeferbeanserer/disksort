@@ -969,7 +969,7 @@ async function loadAppVersion() {
     const info = await res.json();
     updateUI.version = info.version;
     updateUI.packaged = Boolean(info.packaged);
-    setAdminHint(Boolean(info.admin));
+    state.admin = Boolean(info.admin);
     if (info.update?.available && info.update.latest) markUpdateReady(info.update.latest);
     else paintUpdateStatus(`Version ${info.version}`);
   } catch {
@@ -1335,55 +1335,6 @@ function setView(view) {
 
 $("#navScan").addEventListener("click", () => setView("scan"));
 $("#navTemp").addEventListener("click", () => setView("temp"));
-
-/* ---------------------------------------------------------------- admin -- */
-
-function setAdminHint(admin) {
-  state.admin = admin;
-  $("#adminHint").hidden = admin;
-}
-
-const adminModal = $("#adminModal");
-$("#adminHint").addEventListener("click", () => {
-  adminModal.hidden = false;
-  $("#enableAdmin").focus();
-});
-function closeAdmin() {
-  adminModal.hidden = true;
-}
-$("#closeAdmin").addEventListener("click", closeAdmin);
-$("#cancelAdmin").addEventListener("click", closeAdmin);
-adminModal.querySelector("[data-close-admin]").addEventListener("click", closeAdmin);
-
-$("#enableAdmin").addEventListener("click", async () => {
-  const button = $("#enableAdmin");
-  button.disabled = true;
-  button.textContent = "Waiting for Windows…";
-
-  try {
-    const response = await fetch("/api/elevate", { method: "POST", cache: "no-store" });
-    const data = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(data.error || "Windows refused the request");
-
-    for (let i = 0; i < 60; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      try {
-        const info = await (await fetch("/api/version", { cache: "no-store" })).json();
-        if (info.admin) {
-          location.reload();
-          return;
-        }
-      } catch {
-        // The old process is gone and the elevated one is still starting.
-      }
-    }
-    throw new Error("DiskSort did not come back — open it again");
-  } catch (error) {
-    toast(error.message);
-    button.disabled = false;
-    button.textContent = "Restart as administrator";
-  }
-});
 
 /* ----------------------------------------------------------------- temp -- */
 

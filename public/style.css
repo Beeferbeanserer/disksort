@@ -1623,41 +1623,7 @@ button.danger:disabled {
   color: var(--muted);
 }
 
-/* admin hint, temp folders */
-.admin-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 11px 0 7px;
-  border-radius: 999px;
-  border: 1px solid var(--error-line);
-  background: var(--error-bg);
-  color: var(--error-title);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.admin-hint-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  border-radius: 999px;
-  background: var(--error-title);
-  color: var(--error-bg);
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.admin-hint:hover {
-  filter: brightness(0.97);
-}
-
+/* temp folders */
 .temp-th {
   display: grid;
   grid-template-columns: 1fr 90px 120px;

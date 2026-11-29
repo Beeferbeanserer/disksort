@@ -78,20 +78,17 @@ scan streams progress to the page as it goes.
 
 ## Admin mode: the same scan in about 5 seconds
 
-The **5× faster** chip next to Refresh offers admin mode. Windows only lets Administrators read the
-NTFS master file table — the index where every file name, parent folder and size already lives — so
+Started as administrator, DiskSort scans in admin mode automatically. Windows only lets
+Administrators read the NTFS master file table — the index where every file name, parent folder and size already lives — so
 with it DiskSort skips the folder-by-folder walk entirely: it reads the table straight off the
 volume, rebuilds the tree from the parent references, and is done. For 1.5 million files on this PC
 that takes **about 5 seconds** (4–9 s, depending on how busy the disk is) against **10 seconds** for
 a quiet walk and **25–30 s** while Windows Defender is hammering the drive — which is when the gap
 is widest. It is still read-only.
 
-![Turning on admin mode](docs/ui-admin.png)
-
-The chip opens an explanation and a **Restart as administrator** button: Windows asks for
-permission, DiskSort restarts elevated, and the page reloads. Everything is parsed in parallel
-across several lanes and the biggest-file list is kept with a small heap instead of a full sort,
-which is where most of the seconds went before.
+Everything is parsed in parallel across several lanes and the biggest-file list is kept with a
+small heap instead of a full sort, which is where most of the seconds went before. Without admin
+rights the app still works, it just walks the folders instead.
 
 Both paths produce the same tree. If the table cannot be read or looks wrong — a small sanity check
 compares the totals with the volume's used space — the app falls back to the normal walk and says so

@@ -120,17 +120,6 @@
           </label>
 
           <div class="topbar-actions">
-            <button
-              id="adminHint"
-              class="admin-hint"
-              type="button"
-              hidden
-              title="Turn on admin mode — scans read the file index directly, up to 5× faster"
-              aria-label="Turn on admin mode for scans up to 5 times faster"
-            >
-              <span class="admin-hint-mark" aria-hidden="true">!</span>
-              <span>5× faster</span>
-            </button>
             <button id="refreshDrives" class="ghost" type="button" title="Refresh drive list">Refresh</button>
             <button id="scan" class="primary" type="button" disabled>
               <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -404,34 +393,6 @@
         <div class="delete-actions">
           <button id="cancelDelete" class="ghost" type="button">Cancel</button>
           <button id="confirmDelete" class="danger" type="button">Delete</button>
-        </div>
-      </div>
-    </div>
-
-    <div id="adminModal" class="modal" hidden>
-      <div class="modal-backdrop" data-close-admin></div>
-      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="adminTitle">
-        <div class="modal-head">
-          <h2 id="adminTitle">Scan up to 5× faster</h2>
-          <button id="closeAdmin" class="icon-btn" type="button" aria-label="Close">
-            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
-            </svg>
-          </button>
-        </div>
-        <p class="delete-note">
-          Windows keeps every file name and size in one index — the master file table. With admin
-          rights DiskSort reads that index instead of opening every folder on the drive, which is
-          where all the time goes today. Measured on this PC it took about 4–5 seconds instead of
-          10–30 seconds.
-        </p>
-        <p class="delete-note">
-          Windows will ask for permission, then DiskSort restarts and this page reloads. Without it
-          everything works as it does now, just slower.
-        </p>
-        <div class="delete-actions">
-          <button id="cancelAdmin" class="ghost" type="button">Not now</button>
-          <button id="enableAdmin" class="primary" type="button">Restart as administrator</button>
         </div>
       </div>
     </div>
