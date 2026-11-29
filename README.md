@@ -49,15 +49,25 @@ newer the settings button gets a small orange dot and **Update** replaces **Chec
 Settings → Updates. Nothing is installed unless you click it, and the download is only used if
 it matches the SHA-256 published in `update.json`.
 
+## Reopening is instant
+
+A finished scan is saved to `%LOCALAPPDATA%\DiskSort\scan-<drive>.bin` (about 80 MB for 1.5 million
+files). The next launch loads that file instead of walking the drive — under a second instead of ten —
+and the footer says which scan is on screen. **Scan Again** re-walks the drive and replaces it.
+Deleting a folder or file updates the loaded tree, so the sizes stay right until you rescan.
+
 ## Why it is quick
 
 A scan asks Windows for each folder's entries with `FindFirstFileEx` (basic info, large fetch),
 which returns every name *and* size in one pass and in far fewer round trips than one entry at a
-time; 24 threads walk different parts of the drive at once. A C: with 1.5 million files scans in
-about 6.5 seconds here — the same scan took 8–11 seconds before the large-fetch change. Names are
+time. Eight walkers share the drive (more stop helping: a C: scan already burns ~57 seconds of CPU
+in NTFS directory queries), so a drive with 1.5 million files takes about 10 seconds here. Names are
 kept in a compact in-memory index while scanning, so searching the whole drive for `*.pak` answers
 in about 0.2 seconds without reading the disk again. Because the HTTP server is plain sockets, the
 scan streams progress to the page as it goes.
+
+Getting much below that needs the NTFS master file table, which only Administrators can read — the
+saved scan is the alternative: no UAC, and no walk on the second visit.
 
 ## Development
 

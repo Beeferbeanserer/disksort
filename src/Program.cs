@@ -51,12 +51,23 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.13"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.14"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
+        private const int CacheMagic = 0x44534F52; // "DSOR"
+        private const int CacheVersion = 2;
         private const int ChildLimit = 5000;
         private const int FileLimit = 2000;
-        private const int WorkerCount = 24;
+        /// <summary>Two walkers per logical CPU is plenty; DISKSORT_THREADS overrides it.</summary>
+        private static readonly int WorkerCount = WorkerCountFor(Environment.ProcessorCount);
+
+        private static int WorkerCountFor(int processors)
+        {
+            int requested;
+            string raw = Environment.GetEnvironmentVariable("DISKSORT_THREADS");
+            if (int.TryParse(raw, out requested) && requested >= 1 && requested <= 64) return requested;
+            return Math.Max(4, Math.Min(24, processors * 2));
+        }
         private const string AppId = "disksort";
         private const string Repo = "Beeferbeanserer/disksort";
         private const string ReleasesUrl = "https://github.com/" + Repo + "/releases";
@@ -82,6 +93,20 @@ namespace DiskSort
             catch
             {
             }
+        }
+
+        private static string CachePath(string driveId)
+        {
+            var name = new StringBuilder("scan-");
+            for (int i = 0; i < driveId.Length; i++)
+            {
+                char c = driveId[i];
+                name.Append(char.IsLetterOrDigit(c) ? c : '-');
+            }
+
+            string dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DiskSort");
+            return Path.Combine(dir, name + ".bin");
         }
 
         private static readonly string ManifestUrl =
@@ -425,6 +450,10 @@ namespace DiskSort
                     {
                         HandleOpen(stream, path);
                     }
+                    else if (path.StartsWith("/api/restore", StringComparison.Ordinal))
+                    {
+                        HandleRestore(stream, path);
+                    }
                     else if (path.StartsWith("/api/", StringComparison.Ordinal))
                     {
                         WriteJson(stream, "404 Not Found", "{\"error\":\"Not found\"}");
@@ -474,6 +503,7 @@ namespace DiskSort
                     && !path.StartsWith("/api/tree", StringComparison.Ordinal)
                     && !path.StartsWith("/api/find", StringComparison.Ordinal)
                     && !path.StartsWith("/api/open", StringComparison.Ordinal)
+                    && !path.StartsWith("/api/restore", StringComparison.Ordinal)
                     && !path.StartsWith("/api/delete", StringComparison.Ordinal))
                 {
                     path = path.Substring(0, query);
@@ -718,6 +748,8 @@ namespace DiskSort
             private readonly Queue<PendingDir> _queue = new Queue<PendingDir>();
             private readonly HashSet<string> _seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             private readonly List<FileRec> _heap = new List<FileRec>(TopN + 1);
+            private volatile int _heapCount;
+            private long _heapFloor;
             private readonly List<DirEntry> _nodes = new List<DirEntry>(4096);
             private readonly object _treeGate = new object();
             private readonly List<FileHit> _index = new List<FileHit>();
@@ -752,7 +784,10 @@ namespace DiskSort
             public long Directories { get { return Interlocked.Read(ref _directories); } }
             public long Errors { get { return Interlocked.Read(ref _errors); } }
             public long Symlinks { get { return Interlocked.Read(ref _symlinks); } }
-            public long ElapsedMs { get { return _clock.ElapsedMilliseconds; } }
+            public long ElapsedMs { get { return _cachedElapsed >= 0 ? _cachedElapsed : _clock.ElapsedMilliseconds; } }
+
+            private long _cachedElapsed = -1;
+            private long _finishedAt;
 
             public void Run()
             {
@@ -791,7 +826,12 @@ namespace DiskSort
                         files = new List<FileRec>(_heap);
                     }
 
+                    _finishedAt = UnixNow();
                     Result = BuildResult(files);
+
+                    // Keep the scan on disk so the next launch has the tree without walking the drive.
+                    var saver = new Thread(CacheSave);
+                    saver.Start();
                 }
                 catch (Exception error)
                 {
@@ -1122,6 +1162,10 @@ namespace DiskSort
 
             private void Offer(FileRec rec)
             {
+                // Once the heap is full, most files are smaller than its smallest entry: reject them
+                // without touching the lock that every walker would otherwise fight over per file.
+                if (_heapCount >= TopN && rec.Size <= Interlocked.Read(ref _heapFloor)) return;
+
                 lock (_heapGate)
                 {
                     if (_heap.Count < TopN)
@@ -1134,6 +1178,9 @@ namespace DiskSort
                         _heap[0] = rec;
                         SiftDown(0);
                     }
+
+                    _heapCount = _heap.Count;
+                    if (_heap.Count >= TopN) Interlocked.Exchange(ref _heapFloor, _heap[0].Size);
                 }
             }
 
@@ -1179,6 +1226,188 @@ namespace DiskSort
                 return json.ToString();
             }
 
+            private void CacheSave()
+            {
+                try
+                {
+                    SaveCache();
+                    Log("Saved the scan for " + _drive.Id + " to disk");
+                }
+                catch (Exception error)
+                {
+                    Log("Could not save the scan cache: " + error.Message);
+                }
+            }
+
+            public void SaveCache()
+            {
+                string path = CachePath(_drive.Id);
+                string temp = path + ".tmp";
+                Directory.CreateDirectory(Path.GetDirectoryName(path));
+
+                using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+                using (var writer = new BinaryWriter(stream, Encoding.UTF8))
+                {
+                    writer.Write(CacheMagic);
+                    writer.Write(CacheVersion);
+                    writer.Write(_drive.Id);
+                    writer.Write(_drive.Label ?? string.Empty);
+                    writer.Write(_drive.Total);
+                    writer.Write(_drive.Free);
+                    writer.Write(RootId);
+                    writer.Write(RootPath ?? string.Empty);
+                    writer.Write(_finishedAt);
+                    writer.Write(Interlocked.Read(ref _files));
+                    writer.Write(Interlocked.Read(ref _bytes));
+                    writer.Write(Interlocked.Read(ref _directories));
+                    writer.Write(Interlocked.Read(ref _errors));
+                    writer.Write(Interlocked.Read(ref _symlinks));
+                    writer.Write(ElapsedMs);
+
+                    lock (_treeGate)
+                    {
+                        writer.Write(_nodes.Count);
+                        for (int i = 0; i < _nodes.Count; i++)
+                        {
+                            DirEntry node = _nodes[i];
+                            writer.Write(node.Name ?? string.Empty);
+                            writer.Write(node.Parent);
+                            writer.Write(node.FirstChild);
+                            writer.Write(node.LastChild);
+                            writer.Write(node.NextSibling);
+                            writer.Write(node.ChildCount);
+                            writer.Write(node.Size);
+                            writer.Write(node.DirectSize);
+                            writer.Write(node.DirectFiles);
+                        }
+                    }
+
+                    FileRec[] top;
+                    lock (_heapGate) top = _heap.ToArray();
+                    writer.Write(top.Length);
+                    for (int i = 0; i < top.Length; i++)
+                    {
+                        writer.Write(top[i].Name ?? string.Empty);
+                        writer.Write(top[i].Path ?? string.Empty);
+                        writer.Write(top[i].Size);
+                        writer.Write(top[i].Mtime);
+                    }
+
+                    FileHit[] index = Index ?? new FileHit[0];
+                    writer.Write(index.Length);
+                    for (int i = 0; i < index.Length; i++)
+                    {
+                        writer.Write(index[i].Name);
+                        writer.Write(index[i].Size);
+                        writer.Write(index[i].Parent);
+                    }
+                }
+
+                if (File.Exists(path)) File.Delete(path);
+                File.Move(temp, path);
+            }
+
+            public static ScanSession Restore(string driveId)
+            {
+                string path = CachePath(driveId);
+                if (!File.Exists(path)) return null;
+
+                try
+                {
+                    using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
+                    using (var reader = new BinaryReader(stream, Encoding.UTF8))
+                    {
+                        if (reader.ReadInt32() != CacheMagic || reader.ReadInt32() != CacheVersion) return null;
+
+                        var drive = new DriveInfoRec
+                        {
+                            Id = reader.ReadString(),
+                            Label = reader.ReadString(),
+                            Total = reader.ReadInt64(),
+                            Free = reader.ReadInt64(),
+                        };
+                        if (!string.Equals(drive.Id, driveId, StringComparison.OrdinalIgnoreCase)) return null;
+
+                        var session = new ScanSession(drive);
+                        session.RootId = reader.ReadInt32();
+                        session.RootPath = reader.ReadString();
+                        session._finishedAt = reader.ReadInt64();
+                        session._files = reader.ReadInt64();
+                        session._bytes = reader.ReadInt64();
+                        session._directories = reader.ReadInt64();
+                        session._errors = reader.ReadInt64();
+                        session._symlinks = reader.ReadInt64();
+                        session._cachedElapsed = reader.ReadInt64();
+
+                        int count = reader.ReadInt32();
+                        for (int i = 0; i < count; i++)
+                        {
+                            session._nodes.Add(new DirEntry
+                            {
+                                Name = reader.ReadString(),
+                                Parent = reader.ReadInt32(),
+                                FirstChild = reader.ReadInt32(),
+                                LastChild = reader.ReadInt32(),
+                                NextSibling = reader.ReadInt32(),
+                                ChildCount = reader.ReadInt32(),
+                                Size = reader.ReadInt64(),
+                                DirectSize = reader.ReadInt64(),
+                                DirectFiles = reader.ReadInt32(),
+                            });
+                        }
+
+                        int topCount = reader.ReadInt32();
+                        session._heap.Capacity = Math.Max(0, topCount);
+                        for (int i = 0; i < topCount; i++)
+                        {
+                            session._heap.Add(new FileRec
+                            {
+                                Name = reader.ReadString(),
+                                Path = reader.ReadString(),
+                                Size = reader.ReadInt64(),
+                                Mtime = reader.ReadInt64(),
+                            });
+                        }
+                        session._heapCount = topCount;
+
+                        int indexCount = reader.ReadInt32();
+                        var index = new FileHit[indexCount];
+                        for (int i = 0; i < indexCount; i++)
+                        {
+                            index[i] = new FileHit
+                            {
+                                Name = reader.ReadString(),
+                                Size = reader.ReadInt64(),
+                                Parent = reader.ReadInt32(),
+                            };
+                        }
+                        session.Index = index;
+                        session.Finished = true;
+                        return session;
+                    }
+                }
+                catch (Exception error)
+                {
+                    Log("Could not read the saved scan: " + error.Message);
+                    return null;
+                }
+            }
+
+            public void RefreshDrive(DriveInfoRec live)
+            {
+                _drive.Label = live.Label;
+                _drive.Total = live.Total;
+                _drive.Free = live.Free;
+            }
+
+            public string CachedResultJson()
+            {
+                List<FileRec> files;
+                lock (_heapGate) files = new List<FileRec>(_heap);
+                files.Sort((a, b) => b.Size.CompareTo(a.Size));
+                return BuildResult(files);
+            }
+
             private string BuildResult(List<FileRec> files)
             {
                 var json = new StringBuilder(1024 * 1024);
@@ -1210,7 +1439,7 @@ namespace DiskSort
                     .Append(",\"errors\":").Append(Errors)
                     .Append(",\"symlinks\":").Append(Symlinks)
                     .Append(",\"durationMs\":").Append(ElapsedMs)
-                    .Append(",\"finishedAt\":").Append(UnixNow())
+                    .Append(",\"finishedAt\":").Append(_finishedAt)
                     .Append("}}");
                 return json.ToString();
             }
@@ -1600,6 +1829,27 @@ namespace DiskSort
             }
 
             WriteJson(stream, "400 Bad Request", "{\"error\":\"Nothing to delete\"}");
+        }
+
+        /* --------------------------------------------------------------- restore -- */
+
+        private static void HandleRestore(NetworkStream stream, string path)
+        {
+            string id = QueryValue(path, "drive");
+            DriveInfoRec live = GetDrives().Find(d => string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase));
+            ScanSession session = live == null ? null : ScanSession.Restore(id);
+            if (session == null)
+            {
+                WriteJson(stream, "404 Not Found", "{\"error\":\"No saved scan\"}");
+                return;
+            }
+
+            session.RefreshDrive(live);
+            lock (SessionGate)
+            {
+                _lastTree = session;
+            }
+            WriteJson(stream, "200 OK", session.CachedResultJson());
         }
 
         /* ------------------------------------------------------------------ open -- */

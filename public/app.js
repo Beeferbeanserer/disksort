@@ -20,6 +20,7 @@ const state = {
   openGroups: new Set(),
   searchResults: null,
   searchSummary: null,
+  restored: false,
   searching: false,
   searchTimer: null,
 };
@@ -349,6 +350,8 @@ async function startScan() {
   state.expanded = new Set();
   state.openGroups = new Set();
   state.searchResults = null;
+  state.searchSummary = null;
+  state.restored = false;
   state.searching = false;
   $("#search").value = "";
   $("#sort").value = "desc";
@@ -411,6 +414,24 @@ async function startScan() {
   }
 }
 
+async function restoreSaved(drive) {
+  if (!drive || state.scanning) return false;
+
+  try {
+    const response = await fetch(`/api/restore?drive=${encodeURIComponent(drive.id)}`, { cache: "no-store" });
+    if (!response.ok) return false;
+
+    const data = await response.json();
+    if (!data || !data.result) return false;
+
+    state.restored = true;
+    await finishScan(data.result);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function finishScan(result) {
   state.result = result;
   state.selected = result.drive.id;
@@ -448,7 +469,11 @@ async function finishScan(result) {
   )} · ${fmtDuration(result.durationMs)}`;
 
   const notes = [];
-  notes.push(`Read-only scan finished at ${new Date(result.finishedAt).toLocaleTimeString()}.`);
+  notes.push(
+    state.restored
+      ? `Showing the scan saved at ${new Date(result.finishedAt).toLocaleTimeString()} — press Scan Again to refresh it.`
+      : `Read-only scan finished at ${new Date(result.finishedAt).toLocaleTimeString()}.`,
+  );
   if (result.errors) notes.push(`${fmtCount(result.errors)} folders were unreadable.`);
   if (result.symlinks) notes.push(`${fmtCount(result.symlinks)} symbolic links skipped.`);
   notes.push("Arrow opens a folder's subfolders, the + on a [N Files in …] row lists them, click a name to copy its path, right-click for Explorer or delete.");
@@ -464,6 +489,7 @@ async function finishScan(result) {
   } catch (error) {
     toast(error.message);
   }
+  updateScanButton();
   renderRows();
 }
 
@@ -1205,6 +1231,7 @@ $("#driveSelect").addEventListener("change", (event) => {
   state.selected = event.target.value;
   paintDrive();
   updateScanButton();
+  restoreSaved(selectedDrive());
 });
 
 $("#refreshDrives").addEventListener("click", async () => {
@@ -1267,9 +1294,10 @@ $("#rows").addEventListener("contextmenu", (event) => {
 });
 
 loadDrives()
-  .then(() => {
+  .then(async () => {
     if (state.result) return;
     renderTypes([]);
+    await restoreSaved(selectedDrive());
   })
   .catch((error) => {
     $("#errorText").textContent = error.message;
