@@ -52,7 +52,7 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.16"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.17"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
         private const int CacheMagic = 0x44534F52; // "DSOR"
@@ -141,7 +141,14 @@ namespace DiskSort
             Log("start version=" + Version + " port=" + _port + " silent=" + silent +
                 " pid=" + Process.GetCurrentProcess().Id + " temp=" + Path.GetTempPath());
 
-            if (AlreadyRunning())
+            // Started by the "Restart as administrator" button: the old copy is still finishing its
+            // answer and holds the port for a moment, so wait for it instead of bowing out.
+            bool takeover = false;
+            string[] arguments = Environment.GetCommandLineArgs();
+            for (int i = 1; i < arguments.Length; i++)
+                if (string.Equals(arguments[i], "--elevated", StringComparison.OrdinalIgnoreCase)) takeover = true;
+
+            if (!takeover && AlreadyRunning())
             {
                 Log("another instance answered on port " + _port + "; showing its window");
                 if (!silent) OpenWindow();
@@ -153,7 +160,8 @@ namespace DiskSort
             // If another copy turns out to be answering, show its window right away
             // rather than waiting out the whole retry budget.
             Socket listener = null;
-            for (int attempt = 0; attempt < 40 && listener == null; attempt++)
+            int attempts = takeover ? 150 : 40;
+            for (int attempt = 0; attempt < attempts && listener == null; attempt++)
             {
                 try
                 {
@@ -162,7 +170,7 @@ namespace DiskSort
                 }
                 catch (Exception error)
                 {
-                    if (attempt % 4 == 0 && AlreadyRunning())
+                    if (!takeover && attempt % 4 == 0 && AlreadyRunning())
                     {
                         Log("another instance answered on port " + _port + " while binding; showing its window");
                         if (!silent) OpenWindow();
@@ -2444,6 +2452,7 @@ namespace DiskSort
                 var info = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location);
                 info.UseShellExecute = true;
                 info.Verb = "runas";
+                info.Arguments = "--elevated";
                 Process.Start(info);
             }
             catch (Exception error)
