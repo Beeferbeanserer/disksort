@@ -52,7 +52,7 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.18"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.19"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
         private const int CacheMagic = 0x44534F52; // "DSOR"
@@ -829,8 +829,11 @@ namespace DiskSort
                 public long Size;
             }
 
-            /// <summary>Fills the directory and file lists from $MFT. Returns null on success.</summary>
-            public static string Read(string drive, List<DirRaw> dirs, List<FileRaw> files, out long totalSize, Action<long> progress)
+            /// <summary>
+            /// Fills the directory and file lists from $MFT. Returns null on success. The progress callback
+            /// receives the running totals (files, file bytes, folder records) parsed so far.
+            /// </summary>
+            public static string Read(string drive, List<DirRaw> dirs, List<FileRaw> files, out long totalSize, Action<long, long, long> progress)
             {
                 totalSize = 0;
                 parsedRecords = 0;
@@ -892,6 +895,9 @@ namespace DiskSort
                     var laneDirs = new List<DirRaw>[lanes];
                     var laneFiles = new List<FileRaw>[lanes];
                     var progressBytes = new long[1];
+                    var liveFiles = new long[1];
+                    var liveBytes = new long[1];
+                    var liveDirs = new long[1];
 
                     Parallel.For(0, lanes, lane =>
                     {
@@ -916,9 +922,20 @@ namespace DiskSort
                                 }
 
                                 int records = read / size;
+                                int filesBefore = localFiles.Count;
+                                int dirsBefore = localDirs.Count;
                                 for (int r = 0; r < records; r++) ParseOne(buffer, r * size, size, localDirs, localFiles);
                                 Interlocked.Add(ref progressBytes[0], read);
-                                if (progress != null) progress(Interlocked.Read(ref progressBytes[0]));
+
+                                if (progress != null)
+                                {
+                                    long added = 0;
+                                    for (int f = filesBefore; f < localFiles.Count; f++) added += localFiles[f].Size;
+                                    progress(
+                                        Interlocked.Add(ref liveFiles[0], localFiles.Count - filesBefore),
+                                        Interlocked.Add(ref liveBytes[0], added),
+                                        Interlocked.Add(ref liveDirs[0], localDirs.Count - dirsBefore));
+                                }
                             }
                         }
 
@@ -1176,7 +1193,14 @@ namespace DiskSort
                 var files = new List<Ntfs.FileRaw>(2097152);
                 var clock = Stopwatch.StartNew();
                 long parsed;
-                string error = Ntfs.Read(_drive.Id, dirs, files, out parsed, null);
+                string error = Ntfs.Read(_drive.Id, dirs, files, out parsed, delegate(long parsedFiles, long parsedBytes, long parsedDirs)
+                {
+                    // The MFT read is nearly the whole scan, so publish what has been parsed instead of
+                    // leaving the window on zero until the tree is built.
+                    Interlocked.Exchange(ref _files, parsedFiles);
+                    Interlocked.Exchange(ref _bytes, parsedBytes);
+                    Interlocked.Exchange(ref _directories, parsedDirs);
+                });
                 Log("MFT read took " + clock.ElapsedMilliseconds + " ms");
                 if (error != null)
                 {
@@ -1415,6 +1439,10 @@ namespace DiskSort
                     if (!fast)
                     {
                         Mode = "walk";
+                        // A failed MFT attempt may have published partial counts; the walk starts from zero.
+                        Interlocked.Exchange(ref _files, 0);
+                        Interlocked.Exchange(ref _bytes, 0);
+                        Interlocked.Exchange(ref _directories, 0);
                         RootId = AddNode(root, -1);
                         Enqueue(RootId, root);
 
