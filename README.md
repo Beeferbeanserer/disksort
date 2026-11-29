@@ -9,7 +9,7 @@ folder — press its **+** to see each name, extension and size.
 
 ## Install
 
-Download `DiskSort.exe` from the [latest release](../../releases/latest) and run it. One ~105 KB
+Download `DiskSort.exe` from the [latest release](../../releases/latest) and run it. One ~170 KB
 file, no installer, no admin rights, no runtime to download (it uses the .NET Framework that
 ships with Windows). The window opens automatically; the scan is read-only, so nothing on your
 disk is changed.
@@ -42,6 +42,16 @@ the Delete button, and again in the confirmation — the file list itself stays 
 
 ![Right-clicking a game file](docs/ui-delete.png)
 
+## Temp files
+
+The **Temp** tab on the left measures `%TEMP%` and `C:\Windows\Temp` — how many files and how much
+space each holds — and **Clean all** empties them behind a confirmation. Files Windows or an app is
+currently using are skipped instead of forced, so it is safe to run with programs open, and the
+total is refreshed afterwards. Only those two folders are touched, never a folder that merely has
+"temp" in its name.
+
+![Temp folders](docs/ui-temp.png)
+
 ## Updates
 
 The app checks the newest release here on startup and every six hours. When there is something
@@ -66,8 +76,25 @@ kept in a compact in-memory index while scanning, so searching the whole drive f
 in about 0.2 seconds without reading the disk again. Because the HTTP server is plain sockets, the
 scan streams progress to the page as it goes.
 
-Getting much below that needs the NTFS master file table, which only Administrators can read — the
-saved scan is the alternative: no UAC, and no walk on the second visit.
+## Admin mode: the same scan in about 5 seconds
+
+The **5× faster** chip next to Refresh offers admin mode. Windows only lets Administrators read the
+NTFS master file table — the index where every file name, parent folder and size already lives — so
+with it DiskSort skips the folder-by-folder walk entirely: it reads the table straight off the
+volume, rebuilds the tree from the parent references, and is done. On this PC that took **4–5
+seconds** for 1.5 million files against **10 seconds** for a quiet walk (25–30 s when Windows
+Defender is busy, which is when the gap is widest). It is still read-only.
+
+![Turning on admin mode](docs/ui-admin.png)
+
+The chip opens an explanation and a **Restart as administrator** button: Windows asks for
+permission, DiskSort restarts elevated, and the page reloads. Everything is parsed in parallel
+across several lanes and the biggest-file list is kept with a small heap instead of a full sort,
+which is where most of the seconds went before.
+
+Both paths produce the same tree. If the table cannot be read or looks wrong — a small sanity check
+compares the totals with the volume's used space — the app falls back to the normal walk and says so
+in the log. Sparse system files such as `$BadClus` are left out, as every other disk tool does.
 
 ## Development
 

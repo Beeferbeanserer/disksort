@@ -1622,3 +1622,81 @@ button.danger:disabled {
   font-size: 12px;
   color: var(--muted);
 }
+
+/* admin hint, temp folders */
+.admin-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px 0 7px;
+  border-radius: 999px;
+  border: 1px solid var(--error-line);
+  background: var(--error-bg);
+  color: var(--error-title);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.admin-hint-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--error-title);
+  color: var(--error-bg);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.admin-hint:hover {
+  filter: brightness(0.97);
+}
+
+.temp-th {
+  display: grid;
+  grid-template-columns: 1fr 90px 120px;
+  gap: 12px;
+  padding: 14px 16px 8px;
+  color: var(--faint);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.temp-th .right,
+.temp-row .right {
+  text-align: right;
+}
+
+.temp-row {
+  display: grid;
+  grid-template-columns: 1fr 90px 120px;
+  gap: 12px;
+  align-items: center;
+  padding: 12px 16px;
+  border-top: 1px solid var(--row-line);
+  font-size: 13px;
+}
+
+.temp-row strong {
+  font-weight: 600;
+}
+
+.temp-row .temp-path {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.temp-row .right {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}

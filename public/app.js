@@ -21,6 +21,9 @@ const state = {
   searchResults: null,
   searchSummary: null,
   restored: false,
+  view: "scan",
+  admin: false,
+  temp: null,
   searching: false,
   searchTimer: null,
 };
@@ -338,6 +341,7 @@ function drawActivity() {
 async function startScan() {
   const drive = selectedDrive();
   if (!drive || state.scanning) return;
+  setView("scan");
 
   state.scanning = true;
   state.result = null;
@@ -478,6 +482,7 @@ async function finishScan(result) {
   if (result.symlinks) notes.push(`${fmtCount(result.symlinks)} symbolic links skipped.`);
   notes.push("Arrow opens a folder's subfolders, the + on a [N Files in …] row lists them, click a name to copy its path, right-click for Explorer or delete.");
   notes.push("Search covers files too: try *.pak, type:videos or size:>1GB.");
+  if (result.mode === "mft") notes.push("Read straight from the drive's file index (admin mode).");
   $("#footnote").textContent = notes.join(" ");
 
   paintDrive();
@@ -964,6 +969,7 @@ async function loadAppVersion() {
     const info = await res.json();
     updateUI.version = info.version;
     updateUI.packaged = Boolean(info.packaged);
+    setAdminHint(Boolean(info.admin));
     if (info.update?.available && info.update.latest) markUpdateReady(info.update.latest);
     else paintUpdateStatus(`Version ${info.version}`);
   } catch {
@@ -1306,3 +1312,149 @@ loadDrives()
 
 loadAppVersion().then(() => checkForUpdates());
 setInterval(() => checkForUpdates(), 6 * 60 * 60 * 1000);
+
+/* ---------------------------------------------------------------- views -- */
+
+function setView(view) {
+  state.view = view;
+  const scanView = view === "scan";
+
+  $("#navScan").classList.toggle("is-active", scanView);
+  $("#navTemp").classList.toggle("is-active", !scanView);
+  if (scanView) $("#navScan").setAttribute("aria-current", "page");
+  else $("#navScan").removeAttribute("aria-current");
+  if (!scanView) $("#navTemp").setAttribute("aria-current", "page");
+  else $("#navTemp").removeAttribute("aria-current");
+
+  $("#tempSection").hidden = scanView;
+  $("#results").hidden = !scanView || !state.result;
+  $("#emptyState").hidden = !scanView || Boolean(state.result);
+
+  if (!scanView) loadTemp();
+}
+
+$("#navScan").addEventListener("click", () => setView("scan"));
+$("#navTemp").addEventListener("click", () => setView("temp"));
+
+/* ---------------------------------------------------------------- admin -- */
+
+function setAdminHint(admin) {
+  state.admin = admin;
+  $("#adminHint").hidden = admin;
+}
+
+const adminModal = $("#adminModal");
+$("#adminHint").addEventListener("click", () => {
+  adminModal.hidden = false;
+  $("#enableAdmin").focus();
+});
+function closeAdmin() {
+  adminModal.hidden = true;
+}
+$("#closeAdmin").addEventListener("click", closeAdmin);
+$("#cancelAdmin").addEventListener("click", closeAdmin);
+adminModal.querySelector("[data-close-admin]").addEventListener("click", closeAdmin);
+
+$("#enableAdmin").addEventListener("click", async () => {
+  const button = $("#enableAdmin");
+  button.disabled = true;
+  button.textContent = "Waiting for Windows…";
+
+  try {
+    const response = await fetch("/api/elevate", { method: "POST", cache: "no-store" });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || "Windows refused the request");
+
+    for (let i = 0; i < 60; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      try {
+        const info = await (await fetch("/api/version", { cache: "no-store" })).json();
+        if (info.admin) {
+          location.reload();
+          return;
+        }
+      } catch {
+        // The old process is gone and the elevated one is still starting.
+      }
+    }
+    throw new Error("DiskSort did not come back — open it again");
+  } catch (error) {
+    toast(error.message);
+    button.disabled = false;
+    button.textContent = "Restart as administrator";
+  }
+});
+
+/* ----------------------------------------------------------------- temp -- */
+
+async function loadTemp() {
+  const host = $("#tempRows");
+  host.innerHTML = '<p class="hint pad">Measuring temp folders…</p>';
+
+  try {
+    const response = await fetch("/api/temp", { cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not read the temp folders");
+
+    state.temp = data;
+    $("#tempSub").textContent = `${fmtCount(data.files)} files · ${fmtBytes(data.total)}`;
+    $("#cleanTemp").disabled = !data.total;
+
+    host.innerHTML = "";
+    for (const location of data.locations) {
+      const row = document.createElement("div");
+      row.className = "temp-row";
+      row.innerHTML =
+        '<div><strong></strong><span class="temp-path"></span></div><span class="right"></span><span class="right"></span>';
+      row.querySelector("strong").textContent = location.label;
+      row.querySelector(".temp-path").textContent = location.path;
+      row.children[1].textContent = fmtCount(location.files);
+      row.children[2].textContent = fmtBytes(location.size);
+      host.appendChild(row);
+    }
+  } catch (error) {
+    host.innerHTML = "";
+    $("#tempSub").textContent = "Could not measure the temp folders";
+    toast(error.message);
+  }
+}
+
+$("#refreshTemp").addEventListener("click", loadTemp);
+
+const cleanModal = $("#cleanModal");
+function closeClean() {
+  cleanModal.hidden = true;
+}
+$("#cancelClean").addEventListener("click", closeClean);
+cleanModal.querySelector("[data-close-clean]").addEventListener("click", closeClean);
+
+$("#cleanTemp").addEventListener("click", () => {
+  const data = state.temp;
+  if (!data) return;
+  $("#cleanMeta").textContent = `${fmtBytes(data.total)} across ${fmtCount(data.files)} files`;
+  cleanModal.hidden = false;
+  $("#confirmClean").focus();
+});
+
+$("#confirmClean").addEventListener("click", async () => {
+  const button = $("#confirmClean");
+  button.disabled = true;
+  button.textContent = "Cleaning…";
+
+  try {
+    const response = await fetch("/api/temp/clean", { method: "POST", cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not clean the temp folders");
+
+    closeClean();
+    toast(
+      `Freed ${fmtBytes(data.freed)}${data.skipped ? ` · ${fmtCount(data.skipped)} items were in use` : ""}`,
+    );
+    await loadTemp();
+  } catch (error) {
+    toast(error.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Clean";
+  }
+});

@@ -54,6 +54,19 @@
             <span>Scan</span>
           </button>
 
+          <button class="nav-item" id="navTemp" type="button">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M5 7h5.4l1.7 2.2H18a1.6 1.6 0 0 1 1.6 1.6v7.6A1.6 1.6 0 0 1 18 20H6a1.6 1.6 0 0 1-1.6-1.6V8.6A1.6 1.6 0 0 1 6 7Z"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linejoin="round"
+              />
+              <path d="M9 14.2h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+            </svg>
+            <span>Temp</span>
+          </button>
+
           <button class="nav-item" id="navSettings" type="button">
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
@@ -107,6 +120,17 @@
           </label>
 
           <div class="topbar-actions">
+            <button
+              id="adminHint"
+              class="admin-hint"
+              type="button"
+              hidden
+              title="Turn on admin mode — scans read the file index directly, up to 5× faster"
+              aria-label="Turn on admin mode for scans up to 5 times faster"
+            >
+              <span class="admin-hint-mark" aria-hidden="true">!</span>
+              <span>5× faster</span>
+            </button>
             <button id="refreshDrives" class="ghost" type="button" title="Refresh drive list">Refresh</button>
             <button id="scan" class="primary" type="button" disabled>
               <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -238,6 +262,31 @@
           </aside>
         </section>
 
+        <section id="tempSection" class="content" hidden aria-labelledby="tempTitle">
+          <div class="table-card">
+            <div class="table-head">
+              <div class="table-title">
+                <h1 id="tempTitle">Temp folders</h1>
+                <p class="sub" id="tempSub">Measuring…</p>
+              </div>
+              <div class="tools">
+                <button id="refreshTemp" class="ghost" type="button">Refresh</button>
+                <button id="cleanTemp" class="primary" type="button">Clean all</button>
+              </div>
+            </div>
+            <div class="temp-th">
+              <span>Folder</span>
+              <span class="right">Files</span>
+              <span class="right">Size</span>
+            </div>
+            <div id="tempRows" class="temp-rows"></div>
+            <p class="footnote">
+              Clean empties these folders for good. Anything Windows or an app is using right now is
+              skipped, so it is safe to run while programs are open.
+            </p>
+          </div>
+        </section>
+
         <section id="emptyState" class="empty">
           <div class="empty-inner">
             <h1>What’s eating your drive?</h1>
@@ -355,6 +404,50 @@
         <div class="delete-actions">
           <button id="cancelDelete" class="ghost" type="button">Cancel</button>
           <button id="confirmDelete" class="danger" type="button">Delete</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="adminModal" class="modal" hidden>
+      <div class="modal-backdrop" data-close-admin></div>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="adminTitle">
+        <div class="modal-head">
+          <h2 id="adminTitle">Scan up to 5× faster</h2>
+          <button id="closeAdmin" class="icon-btn" type="button" aria-label="Close">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+        <p class="delete-note">
+          Windows keeps every file name and size in one index — the master file table. With admin
+          rights DiskSort reads that index instead of opening every folder on the drive, which is
+          where all the time goes today. Measured on this PC it took about 4–5 seconds instead of
+          10–30 seconds.
+        </p>
+        <p class="delete-note">
+          Windows will ask for permission, then DiskSort restarts and this page reloads. Without it
+          everything works as it does now, just slower.
+        </p>
+        <div class="delete-actions">
+          <button id="cancelAdmin" class="ghost" type="button">Not now</button>
+          <button id="enableAdmin" class="primary" type="button">Restart as administrator</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="cleanModal" class="modal" hidden>
+      <div class="modal-backdrop" data-close-clean></div>
+      <div class="modal-card delete-card" role="dialog" aria-modal="true" aria-labelledby="cleanTitle">
+        <h2 id="cleanTitle">Clean temp files</h2>
+        <p class="delete-path">Your temp folders and Windows temp</p>
+        <p id="cleanMeta" class="delete-meta"></p>
+        <p class="delete-note">
+          Everything inside these folders is deleted permanently. Files in use are skipped.
+        </p>
+        <div class="delete-actions">
+          <button id="cancelClean" class="ghost" type="button">Cancel</button>
+          <button id="confirmClean" class="danger" type="button">Clean</button>
         </div>
       </div>
     </div>

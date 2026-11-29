@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace DiskSort
 {
@@ -51,7 +52,7 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.15"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.16"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
         private const int CacheMagic = 0x44534F52; // "DSOR"
@@ -454,6 +455,18 @@ namespace DiskSort
                     {
                         HandleRestore(stream, path);
                     }
+                    else if (path == "/api/elevate" && method == "POST")
+                    {
+                        HandleElevate(stream);
+                    }
+                    else if (path == "/api/temp")
+                    {
+                        WriteJson(stream, "200 OK", TempJson());
+                    }
+                    else if (path == "/api/temp/clean" && method == "POST")
+                    {
+                        WriteJson(stream, "200 OK", CleanTempJson());
+                    }
                     else if (path.StartsWith("/api/", StringComparison.Ordinal))
                     {
                         WriteJson(stream, "404 Not Found", "{\"error\":\"Not found\"}");
@@ -736,6 +749,356 @@ namespace DiskSort
             public long Size;
             public int Parent;
         }
+        /* ------------------------------------------------------------------ ntfs -- */
+
+        private static bool IsElevated()
+        {
+            try
+            {
+                using (var identity = System.Security.Principal.WindowsIdentity.GetCurrent())
+                {
+                    var principal = new System.Security.Principal.WindowsPrincipal(identity);
+                    return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Reads the NTFS master file table straight off the volume: one sequential read instead of
+        /// the directory-by-directory walk. The volume handle needs Administrator, which is the whole
+        /// reason the app offers an admin mode.
+        /// </summary>
+        private static class Ntfs
+        {
+            private const uint GenericRead = 0x80000000;
+            private const uint ShareAll = 0x00000007;
+            private const uint OpenExisting = 3;
+            private const uint IoctlVolumeData = 0x00090064;
+            private const uint IoctlFileRecord = 0x00090068;
+
+            private const int BytesPerSector = 512;
+
+            public static readonly bool DebugMft = Environment.GetEnvironmentVariable("DISKSORT_MFT_DEBUG") == "1";
+
+            private static readonly object ParseGate = new object();
+            private static long parsedRecords;
+            private static long parsedHits;
+            private static long parsedNamed;
+
+
+            [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(
+                string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle handle, uint code,
+                byte[] input, int inputSize, byte[] output, int outputSize, out int returned, IntPtr overlapped);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool ReadFile(Microsoft.Win32.SafeHandles.SafeFileHandle handle, byte[] buffer,
+                int count, out int read, IntPtr overlapped);
+
+            [DllImport("kernel32.dll", SetLastError = true)]
+            private static extern bool SetFilePointerEx(Microsoft.Win32.SafeHandles.SafeFileHandle handle,
+                long distance, out long position, uint method);
+
+            public struct DirRaw
+            {
+                public long Record;
+                public long Parent;
+                public string Name;
+            }
+
+            public struct FileRaw
+            {
+                public long Parent;
+                public string Name;
+                public long Size;
+            }
+
+            /// <summary>Fills the directory and file lists from $MFT. Returns null on success.</summary>
+            public static string Read(string drive, List<DirRaw> dirs, List<FileRaw> files, out long totalSize, Action<long> progress)
+            {
+                totalSize = 0;
+                parsedRecords = 0;
+                parsedHits = 0;
+                parsedNamed = 0;
+                // NTFS_VOLUME_DATA_BUFFER is 96 bytes; a smaller output buffer makes the ioctl fail.
+                byte[] volumeData = new byte[96];
+                int returned;
+
+                using (var volume = CreateFileW(@"\\.\" + drive.TrimEnd('\\'), GenericRead, ShareAll, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero))
+                {
+                    if (volume == null || volume.IsInvalid)
+                    {
+                        int code = Marshal.GetLastWin32Error();
+                        return code == 5 ? "needs administrator rights" : "could not open the volume (error " + code + ")";
+                    }
+
+                    if (!DeviceIoControl(volume, IoctlVolumeData, null, 0, volumeData, volumeData.Length, out returned, IntPtr.Zero))
+                        return "could not read the volume layout (error " + Marshal.GetLastWin32Error() + ")";
+
+                    uint cluster = BitConverter.ToUInt32(volumeData, 44);
+                    uint recordSize = BitConverter.ToUInt32(volumeData, 48);
+                    long mftValid = BitConverter.ToInt64(volumeData, 56);
+                    if (cluster == 0 || recordSize < 512 || recordSize > 4096 || mftValid <= 0)
+                        return "unsupported volume";
+
+                    byte[] recordZero = GetRecord(volume, 0, (int)recordSize);
+                    if (recordZero == null) return "could not read the MFT header";
+
+                    long declared;
+                    List<long[]> runs = Runlist(recordZero, (int)recordSize, cluster, out declared);
+                    if (runs.Count == 0) return "the MFT layout could not be parsed";
+
+                    int size = (int)recordSize;
+                    int chunkBytes = 16 * 1024 * 1024;
+                    if (DebugMft) Log("MFT: cluster=" + cluster + " record=" + recordSize + " valid=" + mftValid + " runs=" + runs.Count + " first=" + runs[0][0] + "/" + runs[0][1]);
+
+                    // Cut the MFT into chunks, then let several lanes read and parse them at the same time.
+                    var chunks = new List<long[]>();
+                    long remaining = mftValid;
+                    foreach (long[] run in runs)
+                    {
+                        long offset = run[0] * cluster;
+                        long left = Math.Min(run[1] * cluster, remaining);
+                        while (left > 0)
+                        {
+                            int take = (int)Math.Min((long)chunkBytes, left);
+                            take -= take % size;
+                            if (take <= 0) break;
+                            chunks.Add(new long[] { offset, take });
+                            offset += take;
+                            left -= take;
+                            remaining -= take;
+                        }
+                        if (remaining <= 0) break;
+                    }
+
+                    int lanes = Math.Min(6, Math.Max(1, Environment.ProcessorCount / 2));
+                    var laneDirs = new List<DirRaw>[lanes];
+                    var laneFiles = new List<FileRaw>[lanes];
+                    var progressBytes = new long[1];
+
+                    Parallel.For(0, lanes, lane =>
+                    {
+                        var localDirs = new List<DirRaw>(65536);
+                        var localFiles = new List<FileRaw>(262144);
+                        var buffer = new byte[chunkBytes];
+
+                        using (var reader = CreateFileW(@"\\.\" + drive.TrimEnd('\\'), GenericRead, ShareAll, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero))
+                        {
+                            if (reader == null || reader.IsInvalid) return;
+
+                            for (int i = lane; i < chunks.Count; i += lanes)
+                            {
+                                long position;
+                                if (!SetFilePointerEx(reader, chunks[i][0], out position, 0)) continue;
+
+                                int read;
+                                if (!ReadFile(reader, buffer, (int)chunks[i][1], out read, IntPtr.Zero) || read <= 0)
+                                {
+                                    if (DebugMft) Log("MFT: read failed at " + chunks[i][0] + " error " + Marshal.GetLastWin32Error());
+                                    continue;
+                                }
+
+                                int records = read / size;
+                                for (int r = 0; r < records; r++) ParseOne(buffer, r * size, size, localDirs, localFiles);
+                                Interlocked.Add(ref progressBytes[0], read);
+                                if (progress != null) progress(Interlocked.Read(ref progressBytes[0]));
+                            }
+                        }
+
+                        laneDirs[lane] = localDirs;
+                        laneFiles[lane] = localFiles;
+                    });
+
+                    for (int lane = 0; lane < lanes; lane++)
+                    {
+                        if (laneDirs[lane] != null)
+                        {
+                            dirs.AddRange(laneDirs[lane]);
+                            files.AddRange(laneFiles[lane]);
+                        }
+                    }
+
+                    totalSize = Interlocked.Read(ref progressBytes[0]);
+                }
+
+                Log("MFT: parsed " + parsedRecords + " records, " + parsedHits + " FILE signatures, " + parsedNamed + " named, dirs " + dirs.Count + ", files " + files.Count);
+                return dirs.Count > 0 ? null : "the MFT held no records";
+            }
+
+            private static byte[] GetRecord(Microsoft.Win32.SafeHandles.SafeFileHandle volume, long reference, int recordSize)
+            {
+                var input = new byte[8];
+                BitConverter.GetBytes(reference).CopyTo(input, 0);
+                var output = new byte[recordSize + 128];
+                int returned;
+                if (!DeviceIoControl(volume, IoctlFileRecord, input, input.Length, output, output.Length, out returned, IntPtr.Zero))
+                    return null;
+
+                for (int i = 0; i + 4 < Math.Min(returned, 64); i++)
+                {
+                    if (output[i] != 'F' || output[i + 1] != 'I' || output[i + 2] != 'L' || output[i + 3] != 'E') continue;
+                    if (i + recordSize > returned) return null;
+
+                    var record = new byte[recordSize];
+                    Buffer.BlockCopy(output, i, record, 0, recordSize);
+                    return record;
+                }
+
+                return null;
+            }
+
+            private static List<long[]> Runlist(byte[] record, int recordSize, uint cluster, out long declared)
+            {
+                declared = 0;
+                var runs = new List<long[]>();
+                ApplyFixups(record, 0, recordSize);
+
+                int start = BitConverter.ToUInt16(record, 0x14);
+                int p = start;
+                while (p + 8 <= recordSize)
+                {
+                    uint type = BitConverter.ToUInt32(record, p);
+                    if (type == 0xFFFFFFFF) break;
+
+                    int length = BitConverter.ToInt32(record, p + 4);
+                    if (length <= 0 || p + length > recordSize) break;
+
+                    bool nonResident = record[p + 8] != 0;
+                    if (type == 0x80 && nonResident)
+                    {
+                        long dataSize = BitConverter.ToInt64(record, p + 0x30);
+                        if (dataSize > declared) declared = dataSize;
+
+                        int runOffset = BitConverter.ToUInt16(record, p + 0x20);
+                        DecodeRuns(record, p + runOffset, p + length, runs);
+                    }
+
+                    p += length;
+                }
+
+                return runs;
+            }
+
+            private static void DecodeRuns(byte[] buffer, int offset, int end, List<long[]> runs)
+            {
+                long lcn = 0;
+                int p = offset;
+
+                while (p < end)
+                {
+                    byte header = buffer[p++];
+                    if (header == 0) break;
+
+                    int lengthSize = header & 0x0F;
+                    int offsetSize = header >> 4;
+                    if (lengthSize == 0 || p + lengthSize + offsetSize > end) break;
+
+                    long length = 0;
+                    for (int i = 0; i < lengthSize; i++) length |= (long)buffer[p++] << (8 * i);
+
+                    long delta = 0;
+                    for (int i = 0; i < offsetSize; i++) delta |= (long)buffer[p++] << (8 * i);
+                    if (offsetSize > 0 && (delta & (1L << (offsetSize * 8 - 1))) != 0)
+                    {
+                        delta |= -1L << (offsetSize * 8);
+                    }
+
+                    if (delta != 0) lcn += delta;
+                    if (length > 0 && delta != 0) runs.Add(new[] { lcn, length });
+                }
+            }
+
+            private static void ParseOne(byte[] buffer, int offset, int recordSize, List<DirRaw> dirs, List<FileRaw> files)
+            {
+                {
+                    if (buffer[offset] != 'F' || buffer[offset + 1] != 'I' || buffer[offset + 2] != 'L' || buffer[offset + 3] != 'E') return;
+                    if (DebugMft) Interlocked.Increment(ref parsedHits);
+
+                    ApplyFixups(buffer, offset, recordSize);
+
+                    int flags = BitConverter.ToUInt16(buffer, offset + 0x16);
+                    if ((flags & 1) == 0) return;
+
+                    long record = (uint)BitConverter.ToInt32(buffer, offset + 0x2C);
+                    long parent = -1;
+                    string name = null;
+                    long size = 0;
+                    bool directory = false;
+                    bool hasData = false;
+
+                    int p = offset + BitConverter.ToUInt16(buffer, offset + 0x14);
+                    int end = offset + recordSize;
+                    while (p + 8 <= end)
+                    {
+                        uint type = BitConverter.ToUInt32(buffer, p);
+                        if (type == 0xFFFFFFFF) break;
+
+                        int attributeLength = BitConverter.ToInt32(buffer, p + 4);
+                        if (attributeLength <= 0 || p + attributeLength > end) break;
+                        bool nonResident = buffer[p + 8] != 0;
+                        int valueOffset = p + BitConverter.ToUInt16(buffer, p + 0x14);
+
+                        if (type == 0x10 && !nonResident && valueOffset + 36 <= p + attributeLength)
+                        {
+                            directory = (BitConverter.ToUInt32(buffer, valueOffset + 32) & 0x10) != 0;
+                        }
+                        else if (type == 0x30 && !nonResident && name == null && valueOffset + 66 <= p + attributeLength)
+                        {
+                            int nameLength = buffer[valueOffset + 64];
+                            int nameSpace = buffer[valueOffset + 65];
+                            if (nameSpace != 2 && nameLength > 0 && valueOffset + 66 + nameLength * 2 <= p + attributeLength)
+                            {
+                                parent = BitConverter.ToInt64(buffer, valueOffset) & 0x0000FFFFFFFFFFFFL;
+                                name = Encoding.Unicode.GetString(buffer, valueOffset + 66, nameLength * 2);
+                                // The file name attribute carries the attributes too, and is the one that is always there.
+                                directory = (BitConverter.ToUInt32(buffer, valueOffset + 56) & 0x10) != 0;
+                            }
+                        }
+                        else if (type == 0x80)
+                        {
+                            hasData = true;
+                            size = nonResident ? BitConverter.ToInt64(buffer, p + 0x30) : BitConverter.ToInt32(buffer, p + 0x10);
+                        }
+
+                        p += attributeLength;
+                    }
+
+                    if (name == null || parent < 0) return;
+                    // $BadClus describes the whole volume as one sparse file; every other tool ignores it.
+                    if (name == "$BadClus") return;
+                    // Directories carry index attributes, not file data; that is the reliable signal.
+                    if (!hasData) directory = true;
+                    if (DebugMft) Interlocked.Increment(ref parsedNamed);
+                    Interlocked.Increment(ref parsedRecords);
+                    if (directory) dirs.Add(new DirRaw { Record = record, Parent = parent, Name = name });
+                    else files.Add(new FileRaw { Parent = parent, Name = name, Size = size });
+                }
+            }
+
+            private static void ApplyFixups(byte[] buffer, int offset, int recordSize)
+            {
+                int usaOffset = BitConverter.ToUInt16(buffer, offset + 4);
+                int usaCount = BitConverter.ToUInt16(buffer, offset + 6);
+                if (usaCount <= 0 || usaOffset + usaCount * 2 > recordSize) return;
+
+                for (int i = 1; i < usaCount; i++)
+                {
+                    int position = offset + i * BytesPerSector - 2;
+                    int source = offset + usaOffset + i * 2;
+                    if (source + 1 >= offset + recordSize) break;
+                    buffer[position] = buffer[source];
+                    buffer[position + 1] = buffer[source + 1];
+                }
+            }
+        }
 
         private sealed class ScanSession
         {
@@ -786,6 +1149,220 @@ namespace DiskSort
             public long Symlinks { get { return Interlocked.Read(ref _symlinks); } }
             public long ElapsedMs { get { return _cachedElapsed >= 0 ? _cachedElapsed : _clock.ElapsedMilliseconds; } }
 
+            /// <summary>"mft" when the scan used the master file table, "walk" otherwise.</summary>
+            public string Mode = "walk";
+
+            private bool TryMftScan()
+            {
+                var dirs = new List<Ntfs.DirRaw>(262144);
+                var files = new List<Ntfs.FileRaw>(2097152);
+                var clock = Stopwatch.StartNew();
+                long parsed;
+                string error = Ntfs.Read(_drive.Id, dirs, files, out parsed, null);
+                Log("MFT read took " + clock.ElapsedMilliseconds + " ms");
+                if (error != null)
+                {
+                    Log("Fast scan unavailable: " + error);
+                    return false;
+                }
+
+                long totalBytes = 0;
+                for (int i = 0; i < files.Count; i++) totalBytes += files[i].Size;
+
+                long used = Math.Max(0, _drive.Total - _drive.Free);
+                if (Ntfs.DebugMft)
+                {
+                    var biggest = new List<Ntfs.FileRaw>(files);
+                    biggest.Sort((a, b) => b.Size.CompareTo(a.Size));
+                    for (int i = 0; i < 8 && i < biggest.Count; i++)
+                        Log("MFT big " + biggest[i].Name + " = " + biggest[i].Size);
+                    long hugeSum = 0;
+                    int hugeCount = 0;
+                    for (int i = 0; i < files.Count; i++)
+                    {
+                        if (files[i].Size < 4294967296L) continue;
+                        hugeSum += files[i].Size;
+                        hugeCount++;
+                    }
+                    Log("MFT over 4 GB: " + hugeCount + " files, " + hugeSum + " bytes");
+                }
+
+                if (files.Count < 1000 || used <= 0 || totalBytes < used * 0.5 || totalBytes > used * 1.6)
+                {
+                    Log("Fast scan skipped: " + files.Count + " files, " + totalBytes + " bytes against " + used + " used");
+                    return false;
+                }
+
+                clock.Restart();
+                // Record number -> folder id, as a flat array: a dictionary lookup per file is measurably slower.
+                long maxRecord = 5;
+                for (int i = 0; i < dirs.Count; i++) if (dirs[i].Record > maxRecord) maxRecord = dirs[i].Record;
+                for (int i = 0; i < files.Count; i++) if (files[i].Parent > maxRecord) maxRecord = files[i].Parent;
+                var map = new int[maxRecord + 1];
+                for (int i = 0; i < map.Length; i++) map[i] = -1;
+
+                RootId = AddNode(RootPath, -1);
+                map[5] = RootId;
+
+                for (int i = 0; i < dirs.Count; i++)
+                {
+                    if (dirs[i].Record == 5) continue;
+                    int id = _nodes.Count;
+                    _nodes.Add(new DirEntry { Name = dirs[i].Name, Parent = -1, FirstChild = -1, LastChild = -1, NextSibling = -1 });
+                    map[dirs[i].Record] = id;
+                }
+
+                int next = 1;
+                for (int i = 0; i < dirs.Count; i++)
+                {
+                    if (dirs[i].Record == 5) continue;
+                    long dirParent = dirs[i].Parent;
+                    int parentId = dirParent >= 0 && dirParent < map.Length && map[dirParent] >= 0 ? map[dirParent] : RootId;
+                    AttachNode(next++, parentId);
+                }
+
+                var index = new List<FileHit>(files.Count);
+                for (int i = 0; i < files.Count; i++)
+                {
+                    long parentRef = files[i].Parent;
+                    int parentId = parentRef >= 0 && parentRef < map.Length && map[parentRef] >= 0 ? map[parentRef] : RootId;
+                    index.Add(new FileHit { Name = files[i].Name, Size = files[i].Size, Parent = parentId });
+
+                    DirEntry parent = _nodes[parentId];
+                    parent.DirectSize += files[i].Size;
+                    parent.DirectFiles++;
+                    _nodes[parentId] = parent;
+                }
+
+                var depth = new int[_nodes.Count];
+                for (int i = 0; i < _nodes.Count; i++) depth[i] = DepthOf(i, depth);
+
+                var order = new int[_nodes.Count];
+                for (int i = 0; i < order.Length; i++) order[i] = i;
+                Array.Sort(order, (a, b) => depth[b].CompareTo(depth[a]));
+
+                for (int i = 0; i < order.Length; i++)
+                {
+                    int id = order[i];
+                    if (id == RootId) continue;
+                    DirEntry node = _nodes[id];
+                    DirEntry parent = _nodes[node.Parent];
+                    parent.Size += node.Size;
+                    _nodes[node.Parent] = parent;
+                }
+
+                // Only the biggest files matter, so keep a small heap instead of sorting every file.
+                int topCount = Math.Min(TopN, index.Count);
+                var top = new int[topCount];
+                int filled = 0;
+                for (int i = 0; i < index.Count; i++)
+                {
+                    if (filled < topCount)
+                    {
+                        top[filled] = i;
+                        int child = filled++;
+                        while (child > 0)
+                        {
+                            int up = (child - 1) / 2;
+                            if (index[top[up]].Size <= index[top[child]].Size) break;
+                            int swap = top[up];
+                            top[up] = top[child];
+                            top[child] = swap;
+                            child = up;
+                        }
+                    }
+                    else if (index[i].Size > index[top[0]].Size)
+                    {
+                        top[0] = i;
+                        int down = 0;
+                        while (true)
+                        {
+                            int left = down * 2 + 1;
+                            int right = left + 1;
+                            int small = down;
+                            if (left < topCount && index[top[left]].Size < index[top[small]].Size) small = left;
+                            if (right < topCount && index[top[right]].Size < index[top[small]].Size) small = right;
+                            if (small == down) break;
+                            int swap = top[down];
+                            top[down] = top[small];
+                            top[small] = swap;
+                            down = small;
+                        }
+                    }
+                }
+
+                for (int i = 0; i < filled; i++)
+                {
+                    FileHit hit = index[top[i]];
+                    _heap.Add(new FileRec
+                    {
+                        Name = hit.Name,
+                        Path = JoinPath(BuildPath(hit.Parent), hit.Name),
+                        Size = hit.Size,
+                        Mtime = 0,
+                    });
+                }
+                _heap.Sort((a, b) => b.Size.CompareTo(a.Size));
+                _heapCount = _heap.Count;
+
+                if (Ntfs.DebugMft)
+                {
+                    for (int child = _nodes[RootId].FirstChild; child >= 0; child = _nodes[child].NextSibling)
+                        Log("MFT dir " + _nodes[child].Name + " = " + _nodes[child].Size);
+                    for (int i = 0; i < _heap.Count && i < 8; i++)
+                        Log("MFT top " + _heap[i].Path + " = " + _heap[i].Size);
+                }
+
+                lock (_indexGate) _index.AddRange(index);
+                Interlocked.Exchange(ref _files, files.Count);
+                Interlocked.Exchange(ref _bytes, totalBytes);
+                Interlocked.Exchange(ref _directories, _nodes.Count);
+                Mode = "mft";
+                Log("Fast scan read " + files.Count + " files and " + _nodes.Count + " folders from the MFT in " + clock.ElapsedMilliseconds + " ms of tree work");
+                return true;
+            }
+
+            private void AttachNode(int id, int parentId)
+            {
+                DirEntry node = _nodes[id];
+                node.Parent = parentId;
+                _nodes[id] = node;
+
+                DirEntry parent = _nodes[parentId];
+                if (parent.LastChild >= 0)
+                {
+                    DirEntry last = _nodes[parent.LastChild];
+                    last.NextSibling = id;
+                    _nodes[parent.LastChild] = last;
+                }
+                else
+                {
+                    parent.FirstChild = id;
+                }
+                parent.LastChild = id;
+                parent.ChildCount++;
+                _nodes[parentId] = parent;
+            }
+
+            private int DepthOf(int id, int[] depth)
+            {
+                int current = id;
+                int steps = 0;
+                int guard = 0;
+                while (current >= 0 && current < _nodes.Count && guard++ < 4096)
+                {
+                    if (depth[current] > 0)
+                    {
+                        steps += depth[current];
+                        break;
+                    }
+                    current = _nodes[current].Parent;
+                    steps++;
+                }
+                depth[id] = steps;
+                return steps;
+            }
+
             private long _cachedElapsed = -1;
             private long _finishedAt;
 
@@ -795,19 +1372,39 @@ namespace DiskSort
                 {
                     string root = _drive.Id + "\\";
                     RootPath = root;
-                    RootId = AddNode(root, -1);
-                    Enqueue(RootId, root);
 
-                    var workers = new Thread[WorkerCount];
-                    for (int i = 0; i < workers.Length; i++)
+                    bool fast = false;
+                    if (IsElevated())
                     {
-                        workers[i] = new Thread(Work);
-                        workers[i].IsBackground = true;
-                        workers[i].Start();
+                        try
+                        {
+                            fast = TryMftScan();
+                        }
+                        catch (Exception error)
+                        {
+                            Log("Fast scan failed, falling back to the walk: " + error.Message);
+                            fast = false;
+                        }
                     }
-                    for (int i = 0; i < workers.Length; i++) workers[i].Join();
 
-                    Rollup();
+                    if (!fast)
+                    {
+                        Mode = "walk";
+                        RootId = AddNode(root, -1);
+                        Enqueue(RootId, root);
+
+                        var workers = new Thread[WorkerCount];
+                        for (int i = 0; i < workers.Length; i++)
+                        {
+                            workers[i] = new Thread(Work);
+                            workers[i].IsBackground = true;
+                            workers[i].Start();
+                        }
+                        for (int i = 0; i < workers.Length; i++) workers[i].Join();
+
+                        Rollup();
+                    }
+
                     lock (_indexGate)
                     {
                         Index = _index.ToArray();
@@ -1439,6 +2036,7 @@ namespace DiskSort
                     .Append(",\"errors\":").Append(Errors)
                     .Append(",\"symlinks\":").Append(Symlinks)
                     .Append(",\"durationMs\":").Append(ElapsedMs)
+                    .Append(",\"mode\":\"").Append(Mode).Append('"')
                     .Append(",\"finishedAt\":").Append(_finishedAt)
                     .Append("}}");
                 return json.ToString();
@@ -1829,6 +2427,184 @@ namespace DiskSort
             }
 
             WriteJson(stream, "400 Bad Request", "{\"error\":\"Nothing to delete\"}");
+        }
+
+        /* ----------------------------------------------------------------- admin -- */
+
+        private static void HandleElevate(NetworkStream stream)
+        {
+            if (IsElevated())
+            {
+                WriteJson(stream, "200 OK", "{\"restarted\":false,\"reason\":\"already elevated\"}");
+                return;
+            }
+
+            try
+            {
+                var info = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location);
+                info.UseShellExecute = true;
+                info.Verb = "runas";
+                Process.Start(info);
+            }
+            catch (Exception error)
+            {
+                WriteJson(stream, "500 Internal Server Error", "{\"error\":\"" + Esc(error.Message) + "\"}");
+                return;
+            }
+
+            WriteJson(stream, "200 OK", "{\"restarted\":true}");
+            Thread.Sleep(400);
+            Environment.Exit(0);
+        }
+
+        /* ------------------------------------------------------------------ temp -- */
+
+        private sealed class TempLocation
+        {
+            public string Id;
+            public string Label;
+            public string Path;
+        }
+
+        private static List<TempLocation> TempLocations()
+        {
+            var list = new List<TempLocation>();
+            string user = Path.GetTempPath().TrimEnd('\\');
+            if (user.Length > 0) list.Add(new TempLocation { Id = "user", Label = "Your temp files", Path = user });
+
+            string windows = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Temp");
+            if (Directory.Exists(windows) && !string.Equals(windows.TrimEnd('\\'), user, StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add(new TempLocation { Id = "windows", Label = "Windows temp", Path = windows });
+            }
+
+            return list;
+        }
+
+        private static string TempJson()
+        {
+            var json = new StringBuilder(1024);
+            json.Append("{\"locations\":[");
+            long total = 0;
+            long totalFiles = 0;
+
+            List<TempLocation> locations = TempLocations();
+            for (int i = 0; i < locations.Count; i++)
+            {
+                long files;
+                long size = MeasureFolder(locations[i].Path, out files);
+                total += size;
+                totalFiles += files;
+
+                if (i > 0) json.Append(',');
+                json.Append("{\"id\":\"").Append(locations[i].Id)
+                    .Append("\",\"label\":\"").Append(Esc(locations[i].Label))
+                    .Append("\",\"path\":\"").Append(Esc(locations[i].Path))
+                    .Append("\",\"size\":").Append(size)
+                    .Append(",\"files\":").Append(files).Append('}');
+            }
+
+            json.Append("],\"total\":").Append(total)
+                .Append(",\"files\":").Append(totalFiles)
+                .Append('}');
+            return json.ToString();
+        }
+
+        private static long MeasureFolder(string folder, out long files)
+        {
+            long size = 0;
+            files = 0;
+            var pending = new Stack<string>();
+            pending.Push(folder);
+
+            while (pending.Count > 0)
+            {
+                string dir = pending.Pop();
+                string pattern = dir.EndsWith("\\", StringComparison.Ordinal) ? dir + "*" : dir + "\\*";
+                Win32FindData data;
+                IntPtr handle = OpenFind(pattern, out data);
+                if (handle == InvalidHandle || handle == IntPtr.Zero) continue;
+
+                try
+                {
+                    do
+                    {
+                        string name = data.FileName;
+                        if (name == "." || name == "..") continue;
+                        uint attributes = data.FileAttributes;
+                        if ((attributes & FileAttributeReparsePoint) != 0) continue;
+
+                        if ((attributes & FileAttributeDirectory) != 0)
+                        {
+                            pending.Push(Path.Combine(dir, name));
+                        }
+                        else
+                        {
+                            size += ((long)data.SizeHigh << 32) | data.SizeLow;
+                            files++;
+                        }
+                    }
+                    while (FindNextFileW(handle, out data));
+                }
+                finally
+                {
+                    FindClose(handle);
+                }
+            }
+
+            return size;
+        }
+
+        private static string CleanTempJson()
+        {
+            long freed = 0;
+            int skipped = 0;
+
+            foreach (TempLocation location in TempLocations())
+            {
+                if (!Directory.Exists(location.Path)) continue;
+                freed += CleanFolder(location.Path, ref skipped);
+            }
+
+            Log("Cleaned temp folders: " + freed + " bytes freed, " + skipped + " items skipped");
+            return "{\"freed\":" + freed + ",\"skipped\":" + skipped + "}";
+        }
+
+        private static long CleanFolder(string folder, ref int skipped)
+        {
+            long freed = 0;
+
+            string[] files;
+            try { files = Directory.GetFiles(folder); }
+            catch { return 0; }
+
+            foreach (string file in files)
+            {
+                try
+                {
+                    long size = new FileInfo(file).Length;
+                    File.SetAttributes(file, FileAttributes.Normal);
+                    File.Delete(file);
+                    freed += size;
+                }
+                catch
+                {
+                    skipped++;
+                }
+            }
+
+            string[] dirs;
+            try { dirs = Directory.GetDirectories(folder); }
+            catch { return freed; }
+
+            foreach (string dir in dirs)
+            {
+                freed += CleanFolder(dir, ref skipped);
+                try { Directory.Delete(dir, false); }
+                catch { }
+            }
+
+            return freed;
         }
 
         /* --------------------------------------------------------------- restore -- */
@@ -2376,7 +3152,9 @@ namespace DiskSort
                 .Append("\",\"releases\":\"").Append(ReleasesUrl)
                 .Append("\",\"update\":{\"available\":").Append(_pending != null ? "true" : "false")
                 .Append(",\"latest\":").Append(_pending == null ? "null" : "\"" + Esc(_pending.Version) + "\"")
-                .Append(",\"checkedAt\":").Append(_updateCheckedAt)
+                .Append(",\"admin\":").Append(IsElevated() ? "true" : "false")
+                .Append(",\"mode\":\"").Append(_lastTree == null ? "" : Esc(_lastTree.Mode))
+                .Append("\",\"checkedAt\":").Append(_updateCheckedAt)
                 .Append(",\"error\":\"").Append(Esc(_updateError)).Append("\"}}");
             return json.ToString();
         }
