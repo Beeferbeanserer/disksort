@@ -1,0 +1,1253 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+
+namespace DiskSort
+{
+    internal sealed class FileRec
+    {
+        public string Name;
+        public string Path;
+        public long Size;
+        public long Mtime;
+    }
+
+    internal sealed class DriveInfoRec
+    {
+        public string Id;
+        public string Label;
+        public long Total;
+        public long Free;
+    }
+
+    internal static class Program
+    {
+        internal const string Version = "1.0.5"; // rewritten by scripts/release.ts
+
+        private const int TopN = 5000;
+        private const int WorkerCount = 24;
+        private const string AppId = "disksort";
+        private const string Repo = "Beeferbeanserer/disksort";
+        private const string ReleasesUrl = "https://github.com/" + Repo + "/releases";
+
+        private static readonly object LogGate = new object();
+
+        private static void Log(string message)
+        {
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DiskSort");
+                Directory.CreateDirectory(dir);
+                lock (LogGate)
+                {
+                    File.AppendAllText(
+                        Path.Combine(dir, "app.log"),
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + " " + message + Environment.NewLine);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static readonly string ManifestUrl =
+            NonEmpty(Environment.GetEnvironmentVariable("DISKSORT_UPDATE_URL")) ??
+            ("https://github.com/" + Repo + "/releases/latest/download/update.json");
+
+        private static int _port = 4817;
+
+        /* ------------------------------------------------------------- startup -- */
+
+        [STAThread]
+        private static void Main()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            }
+            catch
+            {
+            }
+            ServicePointManager.Expect100Continue = false;
+
+            int parsedPort;
+            if (int.TryParse(Environment.GetEnvironmentVariable("DISKSORT_PORT"), out parsedPort) && parsedPort > 0)
+            {
+                _port = parsedPort;
+            }
+
+            bool silent = Environment.GetEnvironmentVariable("DISKSORT_SILENT") == "1";
+
+            Log("start version=" + Version + " port=" + _port + " silent=" + silent +
+                " pid=" + Process.GetCurrentProcess().Id + " temp=" + Path.GetTempPath());
+
+            if (AlreadyRunning())
+            {
+                // After an update the old copy can still be tearing down; only
+                // defer to it if it is still answering a moment later.
+                Thread.Sleep(700);
+                if (AlreadyRunning())
+                {
+                    Log("another instance answered on port " + _port + "; showing its window");
+                    if (!silent) OpenWindow();
+                    return;
+                }
+            }
+
+            // The previous process may still hold the socket for a moment after
+            // an update, so keep retrying instead of exiting on the first miss.
+            Socket listener = null;
+            for (int attempt = 0; attempt < 120 && listener == null; attempt++)
+            {
+                try
+                {
+                    listener = Bind(_port);
+                    if (attempt > 0) Log("bound port " + _port + " on attempt " + (attempt + 1));
+                }
+                catch (Exception error)
+                {
+                    if (attempt % 20 == 0) Log("port " + _port + " busy (attempt " + (attempt + 1) + "): " + error.Message);
+                    Thread.Sleep(250);
+                }
+            }
+
+            if (listener == null)
+            {
+                Log("could not listen on " + _port + " after retries");
+                if (!silent) OpenWindow();
+                return;
+            }
+            _listener = listener;
+            Log("listening on 127.0.0.1:" + _port);
+
+            var accept = new Thread(() => AcceptLoop(listener));
+            accept.IsBackground = true;
+            accept.Start();
+
+            if (!silent) OpenWindow();
+
+            var updates = new Thread(UpdateLoop);
+            updates.IsBackground = true;
+            updates.Start();
+
+            Thread.Sleep(Timeout.Infinite);
+        }
+
+        private static Socket _listener;
+
+        private static Socket Bind(int port)
+        {
+            var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                socket.Bind(new IPEndPoint(IPAddress.Loopback, port));
+                socket.Listen(128);
+                return socket;
+            }
+            catch
+            {
+                try { socket.Close(); } catch { }
+                throw;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct StartupInfo
+        {
+            public int cb;
+            public string lpReserved;
+            public string lpDesktop;
+            public string lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInformation
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CreateProcess(
+            string applicationName,
+            StringBuilder commandLine,
+            IntPtr processAttributes,
+            IntPtr threadAttributes,
+            bool inheritHandles,
+            uint creationFlags,
+            IntPtr environment,
+            string currentDirectory,
+            ref StartupInfo startupInfo,
+            out ProcessInformation processInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        /// <summary>
+        /// Starts the update batch with no handle inheritance: if the child inherits
+        /// this process's listening socket, the port stays bound after we exit and
+        /// the replacement copy cannot serve.
+        /// </summary>
+        private static bool StartDetached(string commandLine)
+        {
+            var startup = new StartupInfo();
+            startup.cb = Marshal.SizeOf(typeof(StartupInfo));
+            ProcessInformation info;
+            const uint createNoWindow = 0x08000000;
+            bool started = CreateProcess(
+                null,
+                new StringBuilder(commandLine),
+                IntPtr.Zero,
+                IntPtr.Zero,
+                false,
+                createNoWindow,
+                IntPtr.Zero,
+                Path.GetTempPath(),
+                ref startup,
+                out info);
+            if (!started) return false;
+            CloseHandle(info.hProcess);
+            CloseHandle(info.hThread);
+            return true;
+        }
+
+        private static string NonEmpty(string value)
+        {
+            return string.IsNullOrEmpty(value) ? null : value.Trim();
+        }
+
+        private static string BaseUrl()
+        {
+            return "http://127.0.0.1:" + _port.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static bool AlreadyRunning()
+        {
+            try
+            {
+                using (var client = new TcpClient())
+                {
+                    IAsyncResult connect = client.BeginConnect(IPAddress.Loopback, _port, null, null);
+                    if (!connect.AsyncWaitHandle.WaitOne(700)) return false;
+                    client.EndConnect(connect);
+
+                    using (NetworkStream stream = client.GetStream())
+                    {
+                        stream.ReadTimeout = 1200;
+                        byte[] request = Encoding.ASCII.GetBytes(
+                            "GET /api/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                        stream.Write(request, 0, request.Length);
+                        var buffer = new byte[1024];
+                        int read = stream.Read(buffer, 0, buffer.Length);
+                        string text = Encoding.ASCII.GetString(buffer, 0, read);
+                        return text.IndexOf("\"app\":\"" + AppId + "\"", StringComparison.Ordinal) >= 0;
+                    }
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void OpenWindow()
+        {
+            string[] candidates =
+            {
+                @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                @"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                @"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                @"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            };
+
+            foreach (string exe in candidates)
+            {
+                if (!File.Exists(exe)) continue;
+                try
+                {
+                    var info = new ProcessStartInfo(exe);
+                    info.Arguments = "--app=" + BaseUrl() + " --window-size=1440,940";
+                    info.UseShellExecute = false;
+                    Process.Start(info);
+                    return;
+                }
+                catch
+                {
+                }
+            }
+
+            try
+            {
+                Process.Start(new ProcessStartInfo(BaseUrl()) { UseShellExecute = true });
+            }
+            catch
+            {
+            }
+        }
+
+        /* --------------------------------------------------------------- http -- */
+
+        private static void AcceptLoop(Socket listener)
+        {
+            while (true)
+            {
+                try
+                {
+                    Socket client = listener.Accept();
+                    ThreadPool.QueueUserWorkItem(HandleClient, client);
+                }
+                catch
+                {
+                    Thread.Sleep(50);
+                }
+            }
+        }
+
+        private static void HandleClient(object state)
+        {
+            var client = (Socket)state;
+            try
+            {
+                using (client)
+                {
+                    client.ReceiveTimeout = 10000;
+                    client.SendTimeout = 30000;
+                    client.NoDelay = true;
+                    NetworkStream stream = new NetworkStream(client, false);
+
+                    string method;
+                    string path;
+                    if (!ReadRequest(stream, out method, out path)) return;
+
+                    if (path == "/api/version")
+                    {
+                        WriteJson(stream, "200 OK", VersionJson());
+                    }
+                    else if (path == "/api/drives")
+                    {
+                        WriteJson(stream, "200 OK", DrivesJson());
+                    }
+                    else if (path == "/api/update/check")
+                    {
+                        WriteJson(stream, "200 OK", CheckUpdateJson());
+                    }
+                    else if (path == "/api/update/install" && method == "POST")
+                    {
+                        HandleInstall(stream);
+                    }
+                    else if (path.StartsWith("/api/scan", StringComparison.Ordinal))
+                    {
+                        HandleScan(stream, path);
+                    }
+                    else if (path.StartsWith("/api/", StringComparison.Ordinal))
+                    {
+                        WriteJson(stream, "404 Not Found", "{\"error\":\"Not found\"}");
+                    }
+                    else
+                    {
+                        WriteStatic(stream, path);
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool ReadRequest(NetworkStream stream, out string method, out string path)
+        {
+            method = null;
+            path = null;
+            var buffer = new byte[8192];
+            var text = new StringBuilder();
+            int total = 0;
+
+            while (total < buffer.Length)
+            {
+                int read = stream.Read(buffer, total, buffer.Length - total);
+                if (read <= 0) break;
+                total += read;
+                text.Append(Encoding.ASCII.GetString(buffer, total - read, read));
+                if (text.ToString().IndexOf("\r\n\r\n", StringComparison.Ordinal) >= 0) break;
+            }
+
+            string request = text.ToString();
+            int lineEnd = request.IndexOf("\r\n", StringComparison.Ordinal);
+            if (lineEnd <= 0) return false;
+
+            string[] parts = request.Substring(0, lineEnd).Split(' ');
+            if (parts.Length < 2) return false;
+
+            method = parts[0].ToUpperInvariant();
+            path = parts[1];
+            int query = path.IndexOf('?');
+            if (query >= 0)
+            {
+                // Keep the query for /api/scan, which reads ?drive=.
+                if (!path.StartsWith("/api/scan", StringComparison.Ordinal)) path = path.Substring(0, query);
+            }
+            return true;
+        }
+
+        private static void WriteJson(NetworkStream stream, string status, string json)
+        {
+            byte[] body = Encoding.UTF8.GetBytes(json);
+            WriteHead(stream, status, "application/json; charset=utf-8", body.Length);
+            stream.Write(body, 0, body.Length);
+            stream.Flush();
+        }
+
+        private static void WriteHead(NetworkStream stream, string status, string contentType, long length)
+        {
+            var head = new StringBuilder();
+            head.Append("HTTP/1.1 ").Append(status).Append("\r\n");
+            head.Append("Content-Type: ").Append(contentType).Append("\r\n");
+            if (length >= 0) head.Append("Content-Length: ").Append(length).Append("\r\n");
+            head.Append("Cache-Control: no-store\r\n");
+            head.Append("X-Content-Type-Options: nosniff\r\n");
+            head.Append("Connection: close\r\n\r\n");
+            byte[] bytes = Encoding.ASCII.GetBytes(head.ToString());
+            stream.Write(bytes, 0, bytes.Length);
+        }
+
+        private static void WriteStatic(NetworkStream stream, string path)
+        {
+            string name;
+            string type;
+            if (path == "/" || path == "/index.html") { name = "index.html"; type = "text/html; charset=utf-8"; }
+            else if (path == "/app.js") { name = "app.js"; type = "text/javascript; charset=utf-8"; }
+            else if (path == "/style.css") { name = "style.css"; type = "text/css; charset=utf-8"; }
+            else
+            {
+                byte[] missing = Encoding.UTF8.GetBytes("Not found");
+                WriteHead(stream, "404 Not Found", "text/plain; charset=utf-8", missing.Length);
+                stream.Write(missing, 0, missing.Length);
+                return;
+            }
+
+            byte[] body = ReadResource(name);
+            if (body == null)
+            {
+                byte[] missing = Encoding.UTF8.GetBytes("Not found");
+                WriteHead(stream, "404 Not Found", "text/plain; charset=utf-8", missing.Length);
+                stream.Write(missing, 0, missing.Length);
+                return;
+            }
+
+            WriteHead(stream, "200 OK", type, body.Length);
+            stream.Write(body, 0, body.Length);
+            stream.Flush();
+        }
+
+        private static byte[] ReadResource(string name)
+        {
+            // Next to the exe while developing, embedded in the shipped single file.
+            try
+            {
+                string local = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "public", name);
+                if (File.Exists(local)) return File.ReadAllBytes(local);
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                Stream resource = Assembly.GetExecutingAssembly().GetManifestResourceStream(name);
+                if (resource == null) return null;
+                using (resource)
+                using (var memory = new MemoryStream())
+                {
+                    resource.CopyTo(memory);
+                    return memory.ToArray();
+                }
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /* ------------------------------------------------------------- drives -- */
+
+        private static readonly object DriveGate = new object();
+        private static List<DriveInfoRec> _drives;
+        private static DateTime _drivesAt = DateTime.MinValue;
+
+        private static List<DriveInfoRec> GetDrives()
+        {
+            lock (DriveGate)
+            {
+                if (_drives != null && (DateTime.UtcNow - _drivesAt).TotalSeconds < 30) return _drives;
+
+                var list = new List<DriveInfoRec>();
+                try
+                {
+                    foreach (DriveInfo drive in DriveInfo.GetDrives())
+                    {
+                        try
+                        {
+                            if (!drive.IsReady) continue;
+                            long total = drive.TotalSize;
+                            if (total <= 0) continue;
+                            string label = drive.VolumeLabel;
+                            list.Add(new DriveInfoRec
+                            {
+                                Id = drive.Name.Substring(0, 2),
+                                Label = string.IsNullOrEmpty(label) ? "Local Disk" : label,
+                                Total = total,
+                                Free = drive.AvailableFreeSpace,
+                            });
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                list.Sort((a, b) => string.CompareOrdinal(a.Id, b.Id));
+                _drives = list;
+                _drivesAt = DateTime.UtcNow;
+                return list;
+            }
+        }
+
+        private static string DrivesJson()
+        {
+            var json = new StringBuilder();
+            json.Append("{\"drives\":[");
+            List<DriveInfoRec> drives = GetDrives();
+            for (int i = 0; i < drives.Count; i++)
+            {
+                if (i > 0) json.Append(',');
+                DriveInfoRec d = drives[i];
+                json.Append("{\"id\":\"").Append(Esc(d.Id)).Append("\",\"label\":\"").Append(Esc(d.Label))
+                    .Append("\",\"total\":").Append(d.Total).Append(",\"free\":").Append(d.Free).Append('}');
+            }
+            json.Append("]}");
+            return json.ToString();
+        }
+
+        /* --------------------------------------------------------------- scan -- */
+
+        private const uint FileAttributeDirectory = 0x10;
+        private const uint FileAttributeReparsePoint = 0x400;
+        private const int ErrorNoMoreFiles = 18;
+        private static readonly IntPtr InvalidHandle = new IntPtr(-1);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct Win32FindData
+        {
+            public uint FileAttributes;
+            public uint CreationLow;
+            public uint CreationHigh;
+            public uint AccessLow;
+            public uint AccessHigh;
+            public uint WriteLow;
+            public uint WriteHigh;
+            public uint SizeHigh;
+            public uint SizeLow;
+            public uint Reserved0;
+            public uint Reserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string FileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string AlternateFileName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileW(string pattern, out Win32FindData data);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool FindNextFileW(IntPtr handle, out Win32FindData data);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr handle);
+
+        private sealed class ScanSession
+        {
+            private readonly DriveInfoRec _drive;
+            private readonly Stopwatch _clock = Stopwatch.StartNew();
+            private readonly object _gate = new object();
+            private readonly object _heapGate = new object();
+            private readonly Queue<string> _queue = new Queue<string>();
+            private readonly HashSet<string> _seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            private readonly List<FileRec> _heap = new List<FileRec>(TopN + 1);
+
+            private int _active;
+            private long _files;
+            private long _bytes;
+            private long _directories;
+            private long _errors;
+            private long _symlinks;
+
+            public volatile bool Cancelled;
+            public volatile bool Finished;
+            public string Result;
+
+            public ScanSession(DriveInfoRec drive)
+            {
+                _drive = drive;
+            }
+
+            public long Files { get { return Interlocked.Read(ref _files); } }
+            public long Bytes { get { return Interlocked.Read(ref _bytes); } }
+            public long Directories { get { return Interlocked.Read(ref _directories); } }
+            public long Errors { get { return Interlocked.Read(ref _errors); } }
+            public long Symlinks { get { return Interlocked.Read(ref _symlinks); } }
+            public long ElapsedMs { get { return _clock.ElapsedMilliseconds; } }
+
+            public void Run()
+            {
+                try
+                {
+                    string root = _drive.Id + "\\";
+                    Enqueue(root);
+
+                    var workers = new Thread[WorkerCount];
+                    for (int i = 0; i < workers.Length; i++)
+                    {
+                        workers[i] = new Thread(Work);
+                        workers[i].IsBackground = true;
+                        workers[i].Start();
+                    }
+                    for (int i = 0; i < workers.Length; i++) workers[i].Join();
+
+                    List<FileRec> files;
+                    lock (_heapGate)
+                    {
+                        _heap.Sort((a, b) => b.Size.CompareTo(a.Size));
+                        files = new List<FileRec>(_heap);
+                    }
+
+                    Result = BuildResult(files);
+                }
+                catch (Exception error)
+                {
+                    Result = "{\"type\":\"error\",\"message\":\"" + Esc(error.Message) + "\"}";
+                }
+                finally
+                {
+                    Finished = true;
+                }
+            }
+
+            private void Work()
+            {
+                string dir;
+                while (!Cancelled && TryTake(out dir))
+                {
+                    try
+                    {
+                        Enumerate(dir);
+                    }
+                    catch
+                    {
+                        Interlocked.Increment(ref _errors);
+                    }
+                    Finish();
+                }
+            }
+
+            private void Enqueue(string dir)
+            {
+                lock (_gate)
+                {
+                    _queue.Enqueue(dir);
+                    Monitor.PulseAll(_gate);
+                }
+            }
+
+            private bool TryTake(out string dir)
+            {
+                lock (_gate)
+                {
+                    while (true)
+                    {
+                        if (Cancelled)
+                        {
+                            dir = null;
+                            return false;
+                        }
+                        if (_queue.Count > 0)
+                        {
+                            dir = _queue.Dequeue();
+                            _active++;
+                            return true;
+                        }
+                        if (_active == 0)
+                        {
+                            dir = null;
+                            return false;
+                        }
+                        Monitor.Wait(_gate, 20);
+                    }
+                }
+            }
+
+            private void Finish()
+            {
+                lock (_gate)
+                {
+                    _active--;
+                    Monitor.PulseAll(_gate);
+                }
+            }
+
+            private void Enumerate(string dir)
+            {
+                string key = dir.Length > 3 ? dir.TrimEnd('\\') : dir;
+                lock (_seen)
+                {
+                    if (!_seen.Add(key)) return;
+                }
+
+                string pattern = dir.EndsWith("\\", StringComparison.Ordinal) ? dir + "*" : dir + "\\*";
+                Win32FindData data;
+                IntPtr handle = FindFirstFileW(pattern, out data);
+                if (handle == InvalidHandle || handle == IntPtr.Zero)
+                {
+                    Interlocked.Increment(ref _errors);
+                    return;
+                }
+
+                Interlocked.Increment(ref _directories);
+                bool prefixed = dir.EndsWith("\\", StringComparison.Ordinal);
+
+                try
+                {
+                    do
+                    {
+                        if (Cancelled) return;
+                        string name = data.FileName;
+                        if (name == "." || name == "..") continue;
+
+                        uint attributes = data.FileAttributes;
+                        if ((attributes & FileAttributeReparsePoint) != 0)
+                        {
+                            Interlocked.Increment(ref _symlinks);
+                            continue;
+                        }
+
+                        string full = prefixed ? dir + name : dir + "\\" + name;
+                        if ((attributes & FileAttributeDirectory) != 0)
+                        {
+                            Enqueue(full);
+                        }
+                        else
+                        {
+                            long size = ((long)data.SizeHigh << 32) | data.SizeLow;
+                            Interlocked.Increment(ref _files);
+                            Interlocked.Add(ref _bytes, size);
+                            Offer(new FileRec
+                            {
+                                Name = name,
+                                Path = full,
+                                Size = size,
+                                Mtime = FileTimeToUnix(data.WriteHigh, data.WriteLow),
+                            });
+                        }
+                    }
+                    while (FindNextFileW(handle, out data));
+
+                    int error = Marshal.GetLastWin32Error();
+                    if (error != 0 && error != ErrorNoMoreFiles) Interlocked.Increment(ref _errors);
+                }
+                finally
+                {
+                    FindClose(handle);
+                }
+            }
+
+            private static long FileTimeToUnix(uint high, uint low)
+            {
+                long ticks = ((long)high << 32) | low;
+                if (ticks == 0) return 0;
+                return ticks / 10000L - 11644473600000L;
+            }
+
+            private void Offer(FileRec rec)
+            {
+                lock (_heapGate)
+                {
+                    if (_heap.Count < TopN)
+                    {
+                        _heap.Add(rec);
+                        SiftUp(_heap.Count - 1);
+                    }
+                    else if (rec.Size > _heap[0].Size)
+                    {
+                        _heap[0] = rec;
+                        SiftDown(0);
+                    }
+                }
+            }
+
+            private void SiftUp(int index)
+            {
+                while (index > 0)
+                {
+                    int parent = (index - 1) >> 1;
+                    if (_heap[parent].Size <= _heap[index].Size) return;
+                    FileRec swap = _heap[parent];
+                    _heap[parent] = _heap[index];
+                    _heap[index] = swap;
+                    index = parent;
+                }
+            }
+
+            private void SiftDown(int index)
+            {
+                int count = _heap.Count;
+                while (true)
+                {
+                    int smallest = index;
+                    int left = index * 2 + 1;
+                    int right = left + 1;
+                    if (left < count && _heap[left].Size < _heap[smallest].Size) smallest = left;
+                    if (right < count && _heap[right].Size < _heap[smallest].Size) smallest = right;
+                    if (smallest == index) return;
+                    FileRec swap = _heap[smallest];
+                    _heap[smallest] = _heap[index];
+                    _heap[index] = swap;
+                    index = smallest;
+                }
+            }
+
+            public string ProgressJson()
+            {
+                var json = new StringBuilder(120);
+                json.Append("{\"type\":\"progress\",\"files\":").Append(Files)
+                    .Append(",\"bytes\":").Append(Bytes)
+                    .Append(",\"dirs\":").Append(Directories)
+                    .Append(",\"errors\":").Append(Errors)
+                    .Append(",\"ms\":").Append(ElapsedMs).Append('}');
+                return json.ToString();
+            }
+
+            private string BuildResult(List<FileRec> files)
+            {
+                var json = new StringBuilder(1024 * 1024);
+                json.Append("{\"type\":\"done\",\"result\":{\"drive\":{\"id\":\"").Append(Esc(_drive.Id))
+                    .Append("\",\"label\":\"").Append(Esc(_drive.Label))
+                    .Append("\",\"total\":").Append(_drive.Total)
+                    .Append(",\"free\":").Append(_drive.Free)
+                    .Append("},\"files\":[");
+
+                for (int i = 0; i < files.Count; i++)
+                {
+                    FileRec file = files[i];
+                    if (i > 0) json.Append(',');
+                    json.Append("{\"name\":\"").Append(Esc(file.Name))
+                        .Append("\",\"path\":\"").Append(Esc(file.Path))
+                        .Append("\",\"size\":").Append(file.Size)
+                        .Append(",\"mtime\":").Append(file.Mtime).Append('}');
+                }
+
+                json.Append("],\"totalFiles\":").Append(Files)
+                    .Append(",\"totalBytes\":").Append(Bytes)
+                    .Append(",\"directories\":").Append(Directories)
+                    .Append(",\"errors\":").Append(Errors)
+                    .Append(",\"symlinks\":").Append(Symlinks)
+                    .Append(",\"durationMs\":").Append(ElapsedMs)
+                    .Append(",\"finishedAt\":").Append(UnixNow())
+                    .Append("}}");
+                return json.ToString();
+            }
+        }
+
+        private static long UnixNow()
+        {
+            return (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+        }
+
+        private static void HandleScan(NetworkStream stream, string path)
+        {
+            string id = QueryValue(path, "drive");
+            DriveInfoRec drive = GetDrives().Find(d => string.Equals(d.Id, id, StringComparison.OrdinalIgnoreCase));
+            if (drive == null)
+            {
+                WriteJson(stream, "400 Bad Request", "{\"error\":\"Unknown drive\"}");
+                return;
+            }
+
+            WriteHead(stream, "200 OK", "application/x-ndjson; charset=utf-8", -1);
+
+            var session = new ScanSession(drive);
+            var runner = new Thread(session.Run);
+            runner.IsBackground = true;
+            runner.Start();
+
+            while (!session.Finished)
+            {
+                Thread.Sleep(120);
+                if (session.Finished) break;
+                if (!TryWriteLine(stream, session.ProgressJson()))
+                {
+                    session.Cancelled = true;
+                    break;
+                }
+            }
+
+            if (session.Finished && !session.Cancelled && session.Result != null)
+            {
+                TryWriteLine(stream, session.Result);
+            }
+
+            try
+            {
+                stream.Flush();
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool TryWriteLine(NetworkStream stream, string line)
+        {
+            byte[] payload = Encoding.UTF8.GetBytes(line + "\n");
+            try
+            {
+                stream.Write(payload, 0, payload.Length);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static string QueryValue(string path, string key)
+        {
+            int query = path.IndexOf('?');
+            if (query < 0) return string.Empty;
+            string[] pairs = path.Substring(query + 1).Split('&');
+            foreach (string pair in pairs)
+            {
+                int equals = pair.IndexOf('=');
+                string name = equals < 0 ? pair : pair.Substring(0, equals);
+                if (!string.Equals(name, key, StringComparison.OrdinalIgnoreCase)) continue;
+                string value = equals < 0 ? string.Empty : pair.Substring(equals + 1);
+                return Uri.UnescapeDataString(value.Replace("+", " "));
+            }
+            return string.Empty;
+        }
+
+        /* ------------------------------------------------------------- updates -- */
+
+        private sealed class PendingUpdate
+        {
+            public string Version;
+            public string Notes;
+            public string Sha256;
+            public string Url;
+        }
+
+        private static readonly object UpdateGate = new object();
+        private static PendingUpdate _pending;
+        private static string _updateError = string.Empty;
+        private static long _updateCheckedAt;
+
+        private static void UpdateLoop()
+        {
+            Thread.Sleep(5000);
+            while (true)
+            {
+                try
+                {
+                    CheckForUpdate();
+                }
+                catch
+                {
+                }
+                Thread.Sleep((int)TimeSpan.FromHours(6).TotalMilliseconds);
+            }
+        }
+
+        private static void CheckForUpdate()
+        {
+            lock (UpdateGate)
+            {
+                _updateCheckedAt = UnixNow();
+                try
+                {
+                    string url = ManifestUrl + (ManifestUrl.IndexOf('?') >= 0 ? "&" : "?") + "t=" + _updateCheckedAt;
+                    string json;
+                    using (var client = new WebClient())
+                    {
+                        client.Headers["User-Agent"] = "DiskSort/" + Version;
+                        json = client.DownloadString(url);
+                    }
+
+                    string version = JsonString(json, "version");
+                    string sha = JsonString(json, "sha256");
+                    string file = JsonString(json, "url");
+                    string notes = JsonString(json, "notes");
+
+                    if (string.IsNullOrEmpty(version) || string.IsNullOrEmpty(sha) || string.IsNullOrEmpty(file))
+                    {
+                        throw new InvalidOperationException("The update manifest is incomplete");
+                    }
+
+                    if (IsNewer(version, Version))
+                    {
+                        _pending = new PendingUpdate { Version = version, Notes = notes ?? string.Empty, Sha256 = sha, Url = file };
+                    }
+                    else
+                    {
+                        _pending = null;
+                    }
+                    _updateError = string.Empty;
+                }
+                catch (Exception error)
+                {
+                    _updateError = error.Message;
+                }
+            }
+        }
+
+        private static bool IsNewer(string candidate, string current)
+        {
+            int[] left = VersionParts(candidate);
+            int[] right = VersionParts(current);
+            int length = Math.Max(left.Length, right.Length);
+            for (int i = 0; i < length; i++)
+            {
+                int a = i < left.Length ? left[i] : 0;
+                int b = i < right.Length ? right[i] : 0;
+                if (a != b) return a > b;
+            }
+            return false;
+        }
+
+        private static int[] VersionParts(string value)
+        {
+            string text = (value ?? string.Empty).TrimStart('v', 'V');
+            string[] pieces = text.Split('.', '-', '+');
+            var parts = new int[pieces.Length];
+            for (int i = 0; i < pieces.Length; i++)
+            {
+                int number;
+                int.TryParse(pieces[i], NumberStyles.Integer, CultureInfo.InvariantCulture, out number);
+                parts[i] = number;
+            }
+            return parts;
+        }
+
+        private static string VersionJson()
+        {
+            var json = new StringBuilder();
+            json.Append("{\"app\":\"").Append(AppId)
+                .Append("\",\"version\":\"").Append(Esc(Version))
+                .Append("\",\"packaged\":true,\"repo\":\"").Append(Repo)
+                .Append("\",\"releases\":\"").Append(ReleasesUrl)
+                .Append("\",\"update\":{\"available\":").Append(_pending != null ? "true" : "false")
+                .Append(",\"latest\":").Append(_pending == null ? "null" : "\"" + Esc(_pending.Version) + "\"")
+                .Append(",\"checkedAt\":").Append(_updateCheckedAt)
+                .Append(",\"error\":\"").Append(Esc(_updateError)).Append("\"}}");
+            return json.ToString();
+        }
+
+        private static string CheckUpdateJson()
+        {
+            CheckForUpdate();
+            var json = new StringBuilder();
+            json.Append("{\"available\":").Append(_pending != null ? "true" : "false")
+                .Append(",\"current\":\"").Append(Esc(Version))
+                .Append("\",\"latest\":").Append(_pending == null ? "null" : "\"" + Esc(_pending.Version) + "\"")
+                .Append(",\"notes\":").Append(_pending == null ? "null" : "\"" + Esc(_pending.Notes) + "\"")
+                .Append(",\"error\":\"").Append(Esc(_updateError))
+                .Append("\",\"packaged\":true}");
+            return json.ToString();
+        }
+
+        private static void HandleInstall(NetworkStream stream)
+        {
+            try
+            {
+                PendingUpdate update = _pending;
+                if (update == null)
+                {
+                    CheckForUpdate();
+                    update = _pending;
+                }
+                if (update == null) throw new InvalidOperationException("DiskSort is already up to date.");
+
+                string staged = Path.Combine(Path.GetTempPath(), "DiskSort-" + update.Version + ".exe");
+                using (var client = new WebClient())
+                {
+                    client.Headers["User-Agent"] = "DiskSort/" + Version;
+                    client.DownloadFile(update.Url, staged);
+                }
+
+                string hash;
+                using (var sha = SHA256.Create())
+                using (FileStream file = File.OpenRead(staged))
+                {
+                    hash = BitConverter.ToString(sha.ComputeHash(file)).Replace("-", string.Empty).ToLowerInvariant();
+                }
+                if (!string.Equals(hash, update.Sha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(staged); } catch { }
+                    throw new InvalidOperationException("The download failed its checksum check");
+                }
+
+                string target = Assembly.GetExecutingAssembly().Location;
+                string script = Path.Combine(Path.GetTempPath(), "disksort-update-" + UnixNow() + ".bat");
+                int ownPid = Process.GetCurrentProcess().Id;
+                File.WriteAllText(script, UpdateScript(staged, target, ownPid), Encoding.Default);
+
+                Log("installing " + update.Version + ": " + staged + " -> " + target + " via " + script);
+                if (!StartDetached("cmd.exe /c \"" + script + "\""))
+                {
+                    throw new InvalidOperationException("Could not start the update helper");
+                }
+                Log("update batch started");
+
+                WriteJson(stream, "200 OK", "{\"version\":\"" + Esc(update.Version) + "\",\"restarting\":true}");
+                Thread.Sleep(200);
+                // Release the port before the replacement copy starts.
+                try { if (_listener != null) _listener.Close(); } catch { }
+                Thread.Sleep(200);
+                Environment.Exit(0);
+            }
+            catch (Exception error)
+            {
+                WriteJson(stream, "400 Bad Request", "{\"error\":\"" + Esc(error.Message) + "\"}");
+            }
+        }
+
+        private static string UpdateScript(string staged, string target, int ownPid)
+        {
+            var script = new StringBuilder();
+            script.Append("@echo off\r\n");
+            script.Append("setlocal\r\n");
+            script.Append("set /a tries=0\r\n");
+            script.Append("set /a waited=0\r\n");
+            // Wait for this process to release the exe and its port before swapping.
+            script.Append(":waitold\r\n");
+            script.Append("tasklist /fi \"PID eq ").Append(ownPid).Append("\" | find \"").Append(ownPid).Append("\" >nul 2>&1\r\n");
+            script.Append("if errorlevel 1 goto swap\r\n");
+            script.Append("set /a waited+=1\r\n");
+            script.Append("if %waited% geq 60 goto swap\r\n");
+            script.Append("ping 127.0.0.1 -n 2 >nul\r\n");
+            script.Append("goto waitold\r\n");
+            script.Append(":swap\r\n");
+            script.Append("ping 127.0.0.1 -n 2 >nul\r\n");
+            script.Append(":retry\r\n");
+            script.Append("move /y \"").Append(staged).Append("\" \"").Append(target).Append("\" >nul 2>&1\r\n");
+            script.Append("if not errorlevel 1 goto launch\r\n");
+            script.Append("set /a tries+=1\r\n");
+            script.Append("if %tries% geq 40 goto giveup\r\n");
+            script.Append("ping 127.0.0.1 -n 2 >nul\r\n");
+            script.Append("goto retry\r\n");
+            script.Append(":launch\r\n");
+            script.Append("set DISKSORT_SILENT=1\r\n");
+            script.Append("start \"\" \"").Append(target).Append("\"\r\n");
+            script.Append("del \"%~f0\"\r\n");
+            script.Append("exit /b 0\r\n");
+            script.Append(":giveup\r\n");
+            script.Append("del \"%~f0\"\r\n");
+            script.Append("exit /b 1\r\n");
+            return script.ToString();
+        }
+
+        /* ----------------------------------------------------------------- json -- */
+
+        private static string Esc(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return string.Empty;
+            var escaped = new StringBuilder(value.Length + 8);
+            foreach (char c in value)
+            {
+                switch (c)
+                {
+                    case '"': escaped.Append("\\\""); break;
+                    case '\\': escaped.Append("\\\\"); break;
+                    case '\n': escaped.Append("\\n"); break;
+                    case '\r': escaped.Append("\\r"); break;
+                    case '\t': escaped.Append("\\t"); break;
+                    default:
+                        if (c < ' ') escaped.Append("\\u").Append(((int)c).ToString("x4", CultureInfo.InvariantCulture));
+                        else escaped.Append(c);
+                        break;
+                }
+            }
+            return escaped.ToString();
+        }
+
+        private static string JsonString(string json, string key)
+        {
+            if (json == null) return null;
+            int at = json.IndexOf("\"" + key + "\"", StringComparison.Ordinal);
+            if (at < 0) return null;
+            int colon = json.IndexOf(':', at + key.Length + 2);
+            if (colon < 0) return null;
+            int open = json.IndexOf('"', colon + 1);
+            if (open < 0) return null;
+
+            var value = new StringBuilder();
+            for (int i = open + 1; i < json.Length; i++)
+            {
+                char c = json[i];
+                if (c == '"') return value.ToString();
+                if (c != '\\')
+                {
+                    value.Append(c);
+                    continue;
+                }
+                i++;
+                if (i >= json.Length) break;
+                char next = json[i];
+                switch (next)
+                {
+                    case 'n': value.Append('\n'); break;
+                    case 'r': value.Append('\r'); break;
+                    case 't': value.Append('\t'); break;
+                    case 'u':
+                        if (i + 4 < json.Length)
+                        {
+                            int code;
+                            if (int.TryParse(json.Substring(i + 1, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code))
+                            {
+                                value.Append((char)code);
+                                i += 4;
+                            }
+                        }
+                        break;
+                    default: value.Append(next); break;
+                }
+            }
+            return value.ToString();
+        }
+    }
+}

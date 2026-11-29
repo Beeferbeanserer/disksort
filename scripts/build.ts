@@ -1,30 +1,40 @@
 import { join } from "node:path";
 import { mkdir } from "node:fs/promises";
+import { existsSync } from "node:fs";
 
 const root = join(import.meta.dir, "..");
 process.chdir(root);
 
+const csc = "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe";
+if (!existsSync(csc)) {
+  throw new Error(`Missing ${csc} - DiskSort builds with the .NET Framework compiler that ships with Windows.`);
+}
+
 await mkdir("dist", { recursive: true });
 
 const args = [
-  process.execPath,
-  "build",
-  "--compile",
-  "--minify",
-  "--target=bun-windows-x64",
-  // Without this the exe opens a console window that prints the server line
-  // and takes the app down when it is closed.
-  "--windows-hide-console",
-  "--outfile",
-  "dist/DiskSort.exe",
+  csc,
+  "/nologo",
+  "/target:winexe",
+  "/optimize+",
+  "/platform:anycpu",
+  "/win32icon:icon.ico",
+  "/out:dist\\DiskSort.exe",
+  "/resource:public\\index.html,index.html",
+  "/resource:public\\app.js,app.js",
+  "/resource:public\\style.css,style.css",
+  "src\\Program.cs",
 ];
 
-if (await Bun.file("icon.ico").exists()) args.push("--windows-icon=icon.ico");
-args.push("server.ts");
+const build = Bun.spawn(args, { cwd: root, stdout: "pipe", stderr: "pipe" });
+const [out, err, code] = await Promise.all([
+  new Response(build.stdout).text(),
+  new Response(build.stderr).text(),
+  build.exited,
+]);
+if (out.trim()) console.log(out.trim());
+if (err.trim()) console.error(err.trim());
+if (code !== 0) throw new Error(`csc failed with exit code ${code}`);
 
-const proc = Bun.spawn(args, { cwd: root, stdout: "inherit", stderr: "inherit" });
-const code = await proc.exited;
-if (code !== 0) throw new Error(`bun build failed with exit code ${code}`);
-
-const size = (await Bun.file("dist/DiskSort.exe").stat()).size;
-console.log(`Built dist/DiskSort.exe (${(size / 1024 / 1024).toFixed(1)} MB)`);
+const stat = await Bun.file("dist/DiskSort.exe").stat();
+console.log(`Built dist/DiskSort.exe (${(stat.size / 1024).toFixed(0)} KB)`);

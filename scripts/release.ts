@@ -25,16 +25,16 @@ const tag = `v${version}`;
 pkg.version = version;
 await Bun.write("package.json", `${JSON.stringify(pkg, null, 2)}\n`);
 
-const serverFile = Bun.file("server.ts");
-const serverSource = await serverFile.text();
-const updatedSource = serverSource.replace(
-  /const VERSION = "[^"]*";/,
-  `const VERSION = "${version}";`,
+const sourceFile = Bun.file("src/Program.cs");
+const source = await sourceFile.text();
+const updatedSource = source.replace(
+  /internal const string Version = "[^"]*";/,
+  `internal const string Version = "${version}";`,
 );
-if (updatedSource === serverSource && !serverSource.includes(`const VERSION = "${version}";`)) {
-  throw new Error("Could not find the VERSION constant in server.ts");
+if (updatedSource === source && !source.includes(`internal const string Version = "${version}";`)) {
+  throw new Error("Could not find the Version constant in src/Program.cs");
 }
-await Bun.write("server.ts", updatedSource);
+await Bun.write("src/Program.cs", updatedSource);
 
 console.log(`Building DiskSort ${version}…`);
 await $`bun scripts/build.ts`;
