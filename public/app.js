@@ -15,6 +15,7 @@ const state = {
   root: null,
   byId: new Map(),
   children: new Map(),
+  files: new Map(),
   expanded: new Set(),
   searchResults: null,
   searching: false,
@@ -331,6 +332,7 @@ async function startScan() {
   state.root = null;
   state.byId = new Map();
   state.children = new Map();
+  state.files = new Map();
   state.expanded = new Set();
   state.searchResults = null;
   state.searching = false;
@@ -401,6 +403,7 @@ async function finishScan(result) {
   state.root = null;
   state.byId = new Map();
   state.children = new Map();
+  state.files = new Map();
   state.expanded = new Set();
   state.query = "";
   state.searchResults = null;
@@ -433,7 +436,7 @@ async function finishScan(result) {
   notes.push(`Read-only scan finished at ${new Date(result.finishedAt).toLocaleTimeString()}.`);
   if (result.errors) notes.push(`${fmtCount(result.errors)} folders were unreadable.`);
   if (result.symlinks) notes.push(`${fmtCount(result.symlinks)} symbolic links skipped.`);
-  notes.push("Click the arrow to open a folder, click its name to copy the full path.");
+  notes.push("Click the arrow to open a folder, click a name to copy its path, right-click to delete.");
   $("#footnote").textContent = notes.join(" ");
 
   paintDrive();
@@ -475,6 +478,15 @@ async function loadChildren(id) {
   const children = (data.children || []).map((child) => ({ ...child, parentId: id }));
   state.children.set(id, children);
   for (const child of children) state.byId.set(child.id, child);
+
+  const files = (data.files || []).map((file) => ({
+    ...file,
+    id: `file:${id}:${file.name}`,
+    parentId: id,
+    isFile: true,
+  }));
+  state.files.set(id, files);
+
   return children;
 }
 
@@ -514,7 +526,10 @@ function treeRows() {
       return;
     }
 
+    const files = state.files.get(node.id) || [];
     const items = children.map((child) => ({ node: child, depth, parentSize: node.size || 1 }));
+    for (const file of files) items.push({ node: file, depth, parentSize: node.size || 1 });
+
     if (node.childCount > children.length) {
       items.push({
         depth,
@@ -530,18 +545,18 @@ function treeRows() {
         },
       });
     }
-    if (node.directCount > 0) {
+    if (node.directCount > files.length) {
       items.push({
         depth,
         parentSize: node.size || 1,
         node: {
-          id: `files:${node.id}`,
-          name: `[${fmtCount(node.directCount)} files]`,
-          size: node.directSize,
+          id: `morefiles:${node.id}`,
+          name: `… ${fmtCount(node.directCount - files.length)} smaller files not listed`,
+          size: 0,
           parentId: node.id,
           childCount: 0,
           directCount: 0,
-          isFiles: true,
+          isNote: true,
         },
       });
     }
@@ -549,7 +564,7 @@ function treeRows() {
     items.sort((a, b) => (a.node.size - b.node.size) * direction);
     for (const item of items) {
       rows.push(item);
-      if (!item.node.isFiles && !item.node.isNote) walk(item.node, depth + 1);
+      if (!item.node.isFile && !item.node.isNote) walk(item.node, depth + 1);
     }
   };
 
@@ -601,21 +616,30 @@ const FOLDER_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><pat
 
 const FILE_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 3.5h6.4L19 9.1v11.4H7z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" /><path d="M13.4 3.5V9H19" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" /></svg>`;
 
+const WARN_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.6 21 19.5H3L12 3.6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" /><path d="M12 9.4v4.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /><circle cx="12" cy="16.4" r="1" fill="currentColor" /></svg>`;
+
+const TRASH_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4.5 7h15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M6.5 7l.8 11.3A1.7 1.7 0 0 0 9 20h6a1.7 1.7 0 0 0 1.7-1.7L17.5 7" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>`;
+
 function percentText(share) {
   if (!Number.isFinite(share) || share <= 0) return "0.0%";
   return share >= 0.1 ? `${share.toFixed(1)}%` : "<0.1%";
 }
 
+function riskBadge(node) {
+  if (!node.risk) return "";
+  return `<span class="risk-badge is-${node.risk}" title="${escapeHtml(node.why || "")}">${WARN_SVG}</span>`;
+}
+
 function makeRow(node, depth, parentSize, matchPath) {
-  const files = Boolean(node.isFiles);
+  const file = Boolean(node.isFile);
   const note = Boolean(node.isNote);
-  const canExpand = !matchPath && !files && !note && (node.childCount > 0 || node.directCount > 0);
+  const canExpand = !matchPath && !file && !note && (node.childCount > 0 || node.directCount > 0);
   const open = canExpand && state.expanded.has(node.id);
 
   const row = document.createElement("div");
-  row.className = files ? "row is-files" : note ? "row is-note" : "row";
+  row.className = file ? "row is-file" : note ? "row is-note" : "row";
   row.dataset.id = String(node.id);
-  row.title = matchPath ? "Copy full path" : files ? "Files inside this folder" : "Copy full path";
+  row.title = matchPath ? "Copy full path" : "Click to copy the path, right-click to delete";
 
   const indent = Math.max(0, depth) * 16;
   row.innerHTML = `
@@ -628,9 +652,12 @@ function makeRow(node, depth, parentSize, matchPath) {
             }">${CARET_SVG}</button>`
           : '<span class="caret-spacer" aria-hidden="true"></span>'
       }
-      ${note ? '<span class="node-glyph" aria-hidden="true"></span>' : `<span class="node-glyph${files ? " is-files" : ""}">${files ? FILE_SVG : FOLDER_SVG}</span>`}
+      ${note ? '<span class="node-glyph" aria-hidden="true"></span>' : `<span class="node-glyph${file ? " is-files" : ""}">${file ? FILE_SVG : FOLDER_SVG}</span>`}
       <span class="node-text">
-        <span class="node-name"></span>
+        <span class="node-line">
+          <span class="node-name"></span>
+          ${note ? "" : riskBadge(node)}
+        </span>
         ${matchPath ? '<span class="node-path"></span>' : ""}
       </span>
     </span>
@@ -683,9 +710,20 @@ function renderRows() {
       fragment.appendChild(row);
       continue;
     }
-    fragment.appendChild(makeRow(item.node, item.depth, item.parentSize));
+    const row = makeRow(item.node, item.depth, item.parentSize);
+    rowData.set(row, item);
+    fragment.appendChild(row);
   }
   host.appendChild(fragment);
+}
+
+function itemPath(item) {
+  const node = item.node;
+  if (!node.isFile) return nodePath(node);
+  const parent = state.byId.get(node.parentId);
+  const base = parent ? nodePath(parent) : "";
+  if (!base) return node.name;
+  return base.endsWith("\\") ? `${base}${node.name}` : `${base}\\${node.name}`;
 }
 
 /* ---------------------------------------------------------------- theme -- */
@@ -829,6 +867,166 @@ $("#installUpdate").addEventListener("click", async (event) => {
   }
 });
 
+/* ----------------------------------------------------- menu and deleting -- */
+
+const rowData = new WeakMap();
+const menu = $("#menu");
+let menuTarget = null;
+let pendingDelete = null;
+
+function closeMenu() {
+  menu.hidden = true;
+  menuTarget = null;
+}
+
+function openMenu(event, item) {
+  const node = item.node;
+  menuTarget = item;
+
+  $("#menuWarn").hidden = !node.risk;
+  $("#menuWarn").dataset.risk = node.risk || "";
+  $("#menuWarnText").textContent = node.why || "";
+
+  $("#menuDeleteLabel").textContent = node.isFile ? "Delete file" : "Delete folder";
+  const badge = $("#menuDeleteRisk");
+  badge.hidden = !node.risk;
+  badge.dataset.risk = node.risk || "";
+  badge.innerHTML = node.risk ? WARN_SVG : "";
+
+  menu.hidden = false;
+  const rect = menu.getBoundingClientRect();
+  const left = Math.max(8, Math.min(event.clientX, window.innerWidth - rect.width - 8));
+  const top = Math.max(8, Math.min(event.clientY, window.innerHeight - rect.height - 8));
+  menu.style.left = `${left}px`;
+  menu.style.top = `${top}px`;
+}
+
+function closeDelete() {
+  $("#deleteModal").hidden = true;
+  pendingDelete = null;
+}
+
+function openDelete(item) {
+  const node = item.node;
+  pendingDelete = item;
+
+  $("#deleteTitle").textContent = node.isFile ? "Delete file" : "Delete folder";
+  $("#deletePath").textContent = itemPath(item);
+
+  const bits = [fmtBytes(node.size)];
+  if (!node.isFile && node.childCount > 0) bits.push(`${fmtCount(node.childCount)} subfolders`);
+  if (!node.isFile && node.directCount > 0) bits.push(`${fmtCount(node.directCount)} files inside`);
+  $("#deleteMeta").textContent = bits.join(" · ");
+
+  const warning = $("#deleteWarning");
+  warning.hidden = !node.risk;
+  warning.dataset.risk = node.risk || "";
+  if (node.risk) {
+    $("#deleteWarningTitle").textContent = node.risk === "system" ? "Windows may need this" : "This belongs to a game";
+    $("#deleteWarningText").textContent =
+      node.risk === "system"
+        ? "Removing parts of Windows can stop updates, apps or Windows itself from starting. Only delete this if you are sure."
+        : "Files like .pak, .pkg, .ucas and .utoc hold a game's content. Delete one and that game can break until you verify or reinstall it.";
+  }
+
+  $("#confirmDelete").disabled = false;
+  $("#confirmDelete").textContent = "Delete";
+  $("#deleteModal").hidden = false;
+  $("#confirmDelete").focus();
+}
+
+function afterDelete(item, freed) {
+  const node = item.node;
+  const parentId = node.parentId;
+
+  if (node.isFile) {
+    const parent = state.byId.get(parentId);
+    if (parent) {
+      parent.directCount = Math.max(0, (parent.directCount || 0) - 1);
+      parent.directSize = Math.max(0, (parent.directSize || 0) - freed);
+    }
+    state.files.set(
+      parentId,
+      (state.files.get(parentId) || []).filter((file) => file.name !== node.name),
+    );
+  } else {
+    const parent = state.byId.get(parentId);
+    if (parent) parent.childCount = Math.max(0, (parent.childCount || 0) - 1);
+    state.children.set(
+      parentId,
+      (state.children.get(parentId) || []).filter((child) => child.id !== node.id),
+    );
+    state.byId.delete(node.id);
+    state.children.delete(node.id);
+    state.files.delete(node.id);
+    state.expanded.delete(node.id);
+  }
+
+  let cursor = state.byId.get(parentId);
+  while (cursor) {
+    cursor.size = Math.max(0, cursor.size - freed);
+    const up = cursor.parentId;
+    cursor = up === null || up === undefined ? null : state.byId.get(up);
+  }
+
+  renderRows();
+}
+
+$("#menuCopy").addEventListener("click", () => {
+  if (menuTarget) copyPath(itemPath(menuTarget));
+  closeMenu();
+});
+
+$("#menuDelete").addEventListener("click", () => {
+  const item = menuTarget;
+  closeMenu();
+  if (item) openDelete(item);
+});
+
+$("#cancelDelete").addEventListener("click", closeDelete);
+$("#deleteModal").querySelector("[data-close-delete]").addEventListener("click", closeDelete);
+
+$("#confirmDelete").addEventListener("click", async () => {
+  const item = pendingDelete;
+  if (!item) return;
+
+  const node = item.node;
+  const button = $("#confirmDelete");
+  button.disabled = true;
+  button.textContent = "Deleting…";
+
+  const query = node.isFile
+    ? `kind=file&parent=${encodeURIComponent(node.parentId)}&name=${encodeURIComponent(node.name)}`
+    : `kind=folder&id=${encodeURIComponent(node.id)}`;
+
+  try {
+    const response = await fetch(`/api/delete?${query}`, { method: "POST", cache: "no-store" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not delete that");
+
+    const freed = Number(data.freed) || 0;
+    closeDelete();
+    afterDelete(item, freed);
+    toast(`Deleted ${node.name} · ${fmtBytes(freed)} freed`);
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = "Delete";
+    toast(error.message);
+  }
+});
+
+document.addEventListener("click", (event) => {
+  if (!menu.hidden && !event.target.closest("#menu")) closeMenu();
+});
+
+document.addEventListener("scroll", closeMenu, true);
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (!menu.hidden) closeMenu();
+  if (!$("#deleteModal").hidden) closeDelete();
+});
+
 /* ------------------------------------------------------------------ init -- */
 
 applyTheme(themePreference());
@@ -881,19 +1079,26 @@ $("#rows").addEventListener("click", (event) => {
   }
 
   if (row.classList.contains("is-note")) {
-    toast("Only the largest 5,000 folders here are listed — search to find the rest");
+    toast("Only the largest items here are listed — search to find the rest");
     return;
   }
 
-  if (row.classList.contains("is-files")) {
-    toast("Those are files sitting directly in this folder");
+  const item = rowData.get(row);
+  if (item) {
+    copyPath(itemPath(item));
     return;
   }
 
   const match = (state.searchResults || []).find((entry) => String(entry.id) === row.dataset.id);
-  const node = state.byId.get(Number(row.dataset.id));
-  const path = match?.path ?? (node ? nodePath(node) : "");
-  if (path) copyPath(path);
+  if (match?.path) copyPath(match.path);
+});
+
+$("#rows").addEventListener("contextmenu", (event) => {
+  const row = event.target.closest(".row");
+  const item = row ? rowData.get(row) : null;
+  if (!item || item.node.isNote) return;
+  event.preventDefault();
+  openMenu(event, item);
 });
 
 loadDrives()

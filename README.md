@@ -12,6 +12,16 @@ file, no installer, no admin rights, no runtime to download (it uses the .NET Fr
 ships with Windows). The window opens automatically; the scan is read-only, so nothing on your
 disk is changed.
 
+## Deleting
+
+Right-click any folder or file for **Delete**. Before it removes anything the app warns you when the
+item looks important: Windows system folders and files (`Windows`, `Program Files`, `pagefile.sys`, …)
+get a red warning, and game data (`.pak`, `.pkg`, `.ucas`, `.utoc`, `.vpk`, … or anything inside a
+Steam/Epic/Riot/Xbox library) gets an amber one. The same warning icon is drawn next to the file in the tree, so the risky things are visible before you ever right-click. Deletes are permanent — they skip
+the Recycle Bin.
+
+![Right-clicking a game file](docs/ui-delete.png)
+
 ## Updates
 
 The app checks the newest release here on startup and every six hours. When there is something

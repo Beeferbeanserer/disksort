@@ -288,6 +288,52 @@
       </div>
     </div>
 
+    <div id="menu" class="menu" hidden role="menu">
+      <div id="menuWarn" class="menu-warn" hidden>
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 3.6 21 19.5H3L12 3.6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+          <path d="M12 9.4v4.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          <circle cx="12" cy="16.4" r="1" fill="currentColor" />
+        </svg>
+        <span id="menuWarnText"></span>
+      </div>
+      <button id="menuCopy" class="menu-item" type="button" role="menuitem">Copy path</button>
+      <button id="menuDelete" class="menu-item is-danger" type="button" role="menuitem">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M4.5 7h15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          <path d="M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+          <path d="M6.5 7l.8 11.3A1.7 1.7 0 0 0 9 20h6a1.7 1.7 0 0 0 1.7-1.7L17.5 7" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+        </svg>
+        <span id="menuDeleteLabel">Delete</span>
+        <span id="menuDeleteRisk" class="risk-badge" hidden></span>
+      </button>
+    </div>
+
+    <div id="deleteModal" class="modal" hidden>
+      <div class="modal-backdrop" data-close-delete></div>
+      <div class="modal-card delete-card" role="dialog" aria-modal="true" aria-labelledby="deleteTitle">
+        <h2 id="deleteTitle">Delete folder</h2>
+        <p id="deletePath" class="delete-path"></p>
+        <p id="deleteMeta" class="delete-meta"></p>
+        <div id="deleteWarning" class="warning-box" hidden>
+          <svg class="warning-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 3.6 21 19.5H3L12 3.6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            <path d="M12 9.4v4.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+            <circle cx="12" cy="16.4" r="1" fill="currentColor" />
+          </svg>
+          <div>
+            <strong id="deleteWarningTitle"></strong>
+            <span id="deleteWarningText"></span>
+          </div>
+        </div>
+        <p class="delete-note">This deletes it from disk straight away — it does not go to the Recycle Bin.</p>
+        <div class="delete-actions">
+          <button id="cancelDelete" class="ghost" type="button">Cancel</button>
+          <button id="confirmDelete" class="danger" type="button">Delete</button>
+        </div>
+      </div>
+    </div>
+
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <script src="/app.js" type="module"></script>
   </body>

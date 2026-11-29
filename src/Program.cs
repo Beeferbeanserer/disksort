@@ -40,6 +40,7 @@ namespace DiskSort
         public long Size;
         public long DirectSize;
         public int DirectFiles;
+        public bool Deleted;
     }
 
     internal struct PendingDir
@@ -50,10 +51,11 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.8"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.9"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
         private const int ChildLimit = 5000;
+        private const int FileLimit = 2000;
         private const int WorkerCount = 24;
         private const string AppId = "disksort";
         private const string Repo = "Beeferbeanserer/disksort";
@@ -411,6 +413,10 @@ namespace DiskSort
                     {
                         HandleTree(stream, path);
                     }
+                    else if (path.StartsWith("/api/delete", StringComparison.Ordinal) && method == "POST")
+                    {
+                        HandleDelete(stream, path);
+                    }
                     else if (path.StartsWith("/api/find", StringComparison.Ordinal))
                     {
                         HandleFind(stream, path);
@@ -462,7 +468,8 @@ namespace DiskSort
                 // Keep the query for the endpoints that read it.
                 if (!path.StartsWith("/api/scan", StringComparison.Ordinal)
                     && !path.StartsWith("/api/tree", StringComparison.Ordinal)
-                    && !path.StartsWith("/api/find", StringComparison.Ordinal))
+                    && !path.StartsWith("/api/find", StringComparison.Ordinal)
+                    && !path.StartsWith("/api/delete", StringComparison.Ordinal))
                 {
                     path = path.Substring(0, query);
                 }
@@ -818,6 +825,118 @@ namespace DiskSort
                 }
             }
 
+            public string PathOf(int id)
+            {
+                lock (_treeGate)
+                {
+                    return BuildPath(id);
+                }
+            }
+
+            private string BuildPath(int id)
+            {
+                var parts = new List<string>();
+                int current = id;
+                while (current >= 0 && current < _nodes.Count)
+                {
+                    parts.Add(_nodes[current].Name);
+                    current = _nodes[current].Parent;
+                }
+                parts.Reverse();
+
+                var path = new StringBuilder(260);
+                for (int i = 0; i < parts.Count; i++)
+                {
+                    if (i > 0 && path.Length > 0 && path[path.Length - 1] != '\\') path.Append('\\');
+                    path.Append(parts[i]);
+                }
+                return path.ToString();
+            }
+
+            public bool TryGetPath(int id, out string path)
+            {
+                lock (_treeGate)
+                {
+                    path = null;
+                    if (id < 0 || id >= _nodes.Count) return false;
+                    path = BuildPath(id);
+                    return true;
+                }
+            }
+
+            public bool TryRemoveFolder(int id, out long size)
+            {
+                lock (_treeGate)
+                {
+                    size = 0;
+                    if (id <= 0 || id >= _nodes.Count) return false;
+                    DirEntry node = _nodes[id];
+                    if (node.Deleted) return false;
+                    size = node.Size;
+
+                    node.Deleted = true;
+                    node.Size = 0;
+                    _nodes[id] = node;
+
+                    int parentId = node.Parent;
+                    if (parentId < 0) return false;
+
+                    DirEntry parent = _nodes[parentId];
+                    int previous = -1;
+                    for (int child = parent.FirstChild; child >= 0; child = _nodes[child].NextSibling)
+                    {
+                        if (child != id)
+                        {
+                            previous = child;
+                            continue;
+                        }
+
+                        if (previous < 0)
+                        {
+                            parent.FirstChild = _nodes[child].NextSibling;
+                        }
+                        else
+                        {
+                            DirEntry before = _nodes[previous];
+                            before.NextSibling = _nodes[child].NextSibling;
+                            _nodes[previous] = before;
+                        }
+                        break;
+                    }
+
+                    if (parent.ChildCount > 0) parent.ChildCount = parent.ChildCount - 1;
+                    parent.Size = Math.Max(0, parent.Size - size);
+                    _nodes[parentId] = parent;
+                    SubtractFromAncestors(parent.Parent, size);
+                    return true;
+                }
+            }
+
+            public void RemoveFile(int parentId, long size)
+            {
+                lock (_treeGate)
+                {
+                    if (parentId < 0 || parentId >= _nodes.Count) return;
+                    DirEntry parent = _nodes[parentId];
+                    parent.DirectSize = Math.Max(0, parent.DirectSize - size);
+                    parent.DirectFiles = Math.Max(0, parent.DirectFiles - 1);
+                    parent.Size = Math.Max(0, parent.Size - size);
+                    _nodes[parentId] = parent;
+                    SubtractFromAncestors(parent.Parent, size);
+                }
+            }
+
+            private void SubtractFromAncestors(int id, long size)
+            {
+                while (id >= 0 && id < _nodes.Count)
+                {
+                    DirEntry ancestor = _nodes[id];
+                    ancestor.Size = Math.Max(0, ancestor.Size - size);
+                    _nodes[id] = ancestor;
+                    id = ancestor.Parent;
+                }
+            }
+
             private void Rollup()
             {
                 // Children always get a higher id than their parent, so one reverse pass totals the tree.
@@ -1068,6 +1187,117 @@ namespace DiskSort
             }
         }
 
+        /* ----------------------------------------------------------------- risk -- */
+
+        private const int RiskNone = 0;
+        private const int RiskGame = 1;
+        private const int RiskSystem = 2;
+
+        private static readonly string[] ProtectedRoots =
+        {
+            "windows", "windows.old", "program files", "program files (x86)", "programdata", "users",
+            "recovery", "system volume information", "$recycle.bin", "boot", "efi",
+        };
+
+        private static readonly string[] CriticalFiles =
+        {
+            "pagefile.sys", "hiberfil.sys", "swapfile.sys", "bootmgr", "bootnxt", "ntldr", "boot.ini",
+            "bcd", "winload.exe", "winresume.exe", "ntdetect.com", "ntoskrnl.exe", "hal.dll",
+            "kernel32.dll", "user32.dll", "explorer.exe", "ntfs.sys", "win32k.sys", "csrss.exe",
+            "winlogon.exe", "lsass.exe", "services.exe", "smss.exe", "shell32.dll", "config.sys",
+        };
+
+        private static readonly string[] GameArchives =
+        {
+            "pak", "ucas", "utoc", "pkg", "vpk", "bsa", "ba2", "ipk", "assets", "bundle", "uasset",
+            "umap", "unity3d", "pk3", "pk4", "mpq", "rpf", "esm", "esp", "wad", "forge", "pck",
+        };
+
+        private static readonly string[] GameRoots =
+        {
+            "\\steamapps\\", "\\epic games\\", "\\riot games\\", "\\riot client\\", "\\xboxgames\\",
+            "\\gog games\\", "\\gog galaxy\\", "\\battle.net\\", "\\ubisoft\\", "\\ea games\\",
+            "\\origin games\\", "\\rockstar games\\", "\\minecraft",
+        };
+
+        private static string RiskName(int risk)
+        {
+            if (risk == RiskSystem) return "system";
+            if (risk == RiskGame) return "game";
+            return "";
+        }
+
+        private static bool IsDriveRootChild(string path, out string name)
+        {
+            name = null;
+            int colon = path.IndexOf(':');
+            if (colon < 0 || path.Length <= colon + 2) return false;
+            string tail = path.Substring(colon + 1).Trim('\\');
+            if (tail.Length == 0 || tail.IndexOf('\\') >= 0) return false;
+            name = tail;
+            return true;
+        }
+
+        private static bool InGameLibrary(string path)
+        {
+            // Match library folders themselves as well as everything inside them.
+            string padded = path.EndsWith("\\", StringComparison.Ordinal) ? path : path + "\\";
+            foreach (string marker in GameRoots)
+            {
+                if (padded.IndexOf(marker, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            }
+            return false;
+        }
+
+        private static void FolderRisk(string path, out int risk, out string why)
+        {
+            risk = RiskNone;
+            why = "";
+
+            string name;
+            if (IsDriveRootChild(path, out name))
+            {
+                foreach (string protectedName in ProtectedRoots)
+                {
+                    if (!string.Equals(name, protectedName, StringComparison.OrdinalIgnoreCase)) continue;
+                    risk = RiskSystem;
+                    why = "Windows keeps its own files in this folder";
+                    return;
+                }
+            }
+
+            if (InGameLibrary(path))
+            {
+                risk = RiskGame;
+                why = "Part of an installed game library";
+            }
+        }
+
+        private static void FileRisk(string path, string name, out int risk, out string why)
+        {
+            risk = RiskNone;
+            why = "";
+
+            foreach (string critical in CriticalFiles)
+            {
+                if (!string.Equals(name, critical, StringComparison.OrdinalIgnoreCase)) continue;
+                risk = RiskSystem;
+                why = "Windows needs this file to start or run";
+                return;
+            }
+
+            int dot = name.LastIndexOf('.');
+            if (dot <= 0) return;
+            string extension = name.Substring(dot + 1);
+            foreach (string archive in GameArchives)
+            {
+                if (!string.Equals(extension, archive, StringComparison.OrdinalIgnoreCase)) continue;
+                risk = RiskGame;
+                why = InGameLibrary(path) ? "Game data used by an installed game" : "Game archive file";
+                return;
+            }
+        }
+
         /* --------------------------------------------------------------- folders -- */
 
         private static void HandleTree(NetworkStream stream, string path)
@@ -1112,6 +1342,10 @@ namespace DiskSort
             {
                 int child = children[i];
                 DirEntry entry = nodes[child];
+                int risk;
+                string why;
+                FolderRisk(session.PathOf(child), out risk, out why);
+
                 if (i > 0) json.Append(',');
                 json.Append("{\"id\":").Append(child)
                     .Append(",\"name\":\"").Append(Esc(entry.Name))
@@ -1119,11 +1353,160 @@ namespace DiskSort
                     .Append(",\"directSize\":").Append(entry.DirectSize)
                     .Append(",\"directCount\":").Append(entry.DirectFiles)
                     .Append(",\"childCount\":").Append(entry.ChildCount)
-                    .Append('}');
+                    .Append(",\"risk\":\"").Append(RiskName(risk))
+                    .Append("\",\"why\":\"").Append(Esc(why))
+                    .Append("\"}");
             }
 
-            json.Append("]}");
+            json.Append("],\"files\":");
+            AppendFiles(json, session.PathOf(id), FileLimit);
+            json.Append('}');
             return json.ToString();
+        }
+
+        private static void AppendFiles(StringBuilder json, string dirPath, int limit)
+        {
+            var names = new List<string>();
+            var sizes = new List<long>();
+
+            string pattern = dirPath.EndsWith("\\", StringComparison.Ordinal) ? dirPath + "*" : dirPath + "\\*";
+            Win32FindData data;
+            IntPtr handle = FindFirstFileW(pattern, out data);
+            if (handle != InvalidHandle && handle != IntPtr.Zero)
+            {
+                try
+                {
+                    do
+                    {
+                        string name = data.FileName;
+                        if (name == "." || name == "..") continue;
+                        uint attributes = data.FileAttributes;
+                        if ((attributes & FileAttributeDirectory) != 0) continue;
+                        if ((attributes & FileAttributeReparsePoint) != 0) continue;
+                        names.Add(name);
+                        sizes.Add(((long)data.SizeHigh << 32) | data.SizeLow);
+                    }
+                    while (FindNextFileW(handle, out data));
+                }
+                finally
+                {
+                    FindClose(handle);
+                }
+            }
+
+            var order = new List<int>(names.Count);
+            for (int i = 0; i < names.Count; i++) order.Add(i);
+            order.Sort((a, b) => sizes[b].CompareTo(sizes[a]));
+            if (order.Count > limit) order.RemoveRange(limit, order.Count - limit);
+
+            json.Append('[');
+            for (int i = 0; i < order.Count; i++)
+            {
+                int index = order[i];
+                int risk;
+                string why;
+                FileRisk(Path.Combine(dirPath, names[index]), names[index], out risk, out why);
+                if (i > 0) json.Append(',');
+                json.Append("{\"name\":\"").Append(Esc(names[index]))
+                    .Append("\",\"size\":").Append(sizes[index])
+                    .Append(",\"risk\":\"").Append(RiskName(risk))
+                    .Append("\",\"why\":\"").Append(Esc(why))
+                    .Append("\"}");
+            }
+            json.Append(']');
+        }
+
+        private static void HandleDelete(NetworkStream stream, string path)
+        {
+            ScanSession session = _lastTree;
+            if (session == null)
+            {
+                WriteJson(stream, "409 Conflict", "{\"error\":\"Scan a drive first\"}");
+                return;
+            }
+
+            string kind = QueryValue(path, "kind");
+            if (kind == "folder")
+            {
+                int id;
+                if (!int.TryParse(QueryValue(path, "id"), out id) || id <= 0)
+                {
+                    WriteJson(stream, "400 Bad Request", "{\"error\":\"Unknown folder\"}");
+                    return;
+                }
+                if (id == session.RootId)
+                {
+                    WriteJson(stream, "400 Bad Request", "{\"error\":\"That is the drive itself\"}");
+                    return;
+                }
+
+                string folder;
+                if (!session.TryGetPath(id, out folder) || !Directory.Exists(folder))
+                {
+                    WriteJson(stream, "404 Not Found", "{\"error\":\"That folder is already gone. Scan again.\"}");
+                    return;
+                }
+
+                try
+                {
+                    Directory.Delete(folder, true);
+                }
+                catch (Exception error)
+                {
+                    WriteJson(stream, "500 Internal Server Error", "{\"error\":\"" + Esc(error.Message) + "\"}");
+                    return;
+                }
+
+                long freed;
+                session.TryRemoveFolder(id, out freed);
+                WriteJson(stream, "200 OK", "{\"freed\":" + freed + ",\"kind\":\"folder\"}");
+                return;
+            }
+
+            if (kind == "file")
+            {
+                int parent;
+                string name = QueryValue(path, "name");
+                if (!int.TryParse(QueryValue(path, "parent"), out parent) || string.IsNullOrEmpty(name)
+                    || name.IndexOf('\\') >= 0 || name.IndexOf('/') >= 0 || name == "." || name == "..")
+                {
+                    WriteJson(stream, "400 Bad Request", "{\"error\":\"Unknown file\"}");
+                    return;
+                }
+
+                string folder;
+                if (!session.TryGetPath(parent, out folder))
+                {
+                    WriteJson(stream, "404 Not Found", "{\"error\":\"That folder is already gone. Scan again.\"}");
+                    return;
+                }
+
+                string file = Path.Combine(folder, name);
+                var info = new FileInfo(file);
+                if (!info.Exists)
+                {
+                    WriteJson(stream, "404 Not Found", "{\"error\":\"That file is already gone. Scan again.\"}");
+                    return;
+                }
+
+                long size = info.Length;
+                try
+                {
+                    File.SetAttributes(file, FileAttributes.Normal);
+                    File.Delete(file);
+                }
+                catch (Exception error)
+                {
+                    WriteJson(stream, "500 Internal Server Error", "{\"error\":\"" + Esc(error.Message) + "\"}");
+                    return;
+                }
+
+                session.RemoveFile(parent, size);
+                WriteJson(stream, "200 OK", "{\"freed\":" + size + ",\"kind\":\"file\"}");
+                return;
+            }
+
+            WriteJson(stream, "400 Bad Request", "{\"error\":\"Nothing to delete\"}");
         }
 
         private static void HandleFind(NetworkStream stream, string path)
