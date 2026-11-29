@@ -664,11 +664,6 @@ function percentText(share) {
   return share >= 0.1 ? `${share.toFixed(1)}%` : "<0.1%";
 }
 
-function riskBadge(node) {
-  if (!node.risk) return "";
-  return `<span class="risk-badge is-${node.risk}" title="${escapeHtml(node.why || "")}">${WARN_SVG}</span>`;
-}
-
 function makeRow(node, depth, parentSize, matchPath) {
   const file = Boolean(node.isFile);
   const note = Boolean(node.isNote);
@@ -715,7 +710,6 @@ function makeRow(node, depth, parentSize, matchPath) {
         <span class="node-line">
           <span class="node-name"></span>
           ${extension ? '<span class="node-ext"></span>' : ""}
-          ${note || group ? "" : riskBadge(node)}
         </span>
         ${matchPath ? '<span class="node-path"></span>' : ""}
       </span>
