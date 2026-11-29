@@ -52,7 +52,7 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.17"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.18"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
         private const int CacheMagic = 0x44534F52; // "DSOR"
@@ -794,6 +794,7 @@ namespace DiskSort
 
             private static readonly object ParseGate = new object();
             private static long parsedRecords;
+            private static long shortDirs;
             private static long parsedHits;
             private static long parsedNamed;
 
@@ -1038,8 +1039,10 @@ namespace DiskSort
                     long record = (uint)BitConverter.ToInt32(buffer, offset + 0x2C);
                     long parent = -1;
                     string name = null;
+                    int nameValueOffset = -1;
+                    bool dosName = false;
                     long size = 0;
-                    bool directory = false;
+                    bool directory = (flags & 0x0002) != 0;
                     bool hasData = false;
 
                     int p = offset + BitConverter.ToUInt16(buffer, offset + 0x14);
@@ -1054,20 +1057,20 @@ namespace DiskSort
                         bool nonResident = buffer[p + 8] != 0;
                         int valueOffset = p + BitConverter.ToUInt16(buffer, p + 0x14);
 
-                        if (type == 0x10 && !nonResident && valueOffset + 36 <= p + attributeLength)
-                        {
-                            directory = (BitConverter.ToUInt32(buffer, valueOffset + 32) & 0x10) != 0;
-                        }
-                        else if (type == 0x30 && !nonResident && name == null && valueOffset + 66 <= p + attributeLength)
+                        if (type == 0x30 && !nonResident && valueOffset + 66 <= p + attributeLength)
                         {
                             int nameLength = buffer[valueOffset + 64];
                             int nameSpace = buffer[valueOffset + 65];
-                            if (nameSpace != 2 && nameLength > 0 && valueOffset + 66 + nameLength * 2 <= p + attributeLength)
+                            if (nameLength > 0 && valueOffset + 66 + nameLength * 2 <= p + attributeLength)
                             {
-                                parent = BitConverter.ToInt64(buffer, valueOffset) & 0x0000FFFFFFFFFFFFL;
-                                name = Encoding.Unicode.GetString(buffer, valueOffset + 66, nameLength * 2);
-                                // The file name attribute carries the attributes too, and is the one that is always there.
-                                directory = (BitConverter.ToUInt32(buffer, valueOffset + 56) & 0x10) != 0;
+                                // Namespace 2 is the old 8.3 name; taken only when there is nothing better.
+                                if (name == null || (dosName && nameSpace != 2))
+                                {
+                                    parent = BitConverter.ToInt64(buffer, valueOffset) & 0x0000FFFFFFFFFFFFL;
+                                    name = Encoding.Unicode.GetString(buffer, valueOffset + 66, nameLength * 2);
+                                    nameValueOffset = valueOffset;
+                                    dosName = nameSpace == 2;
+                                }
                             }
                         }
                         else if (type == 0x80)
@@ -1082,9 +1085,16 @@ namespace DiskSort
                     if (name == null || parent < 0) return;
                     // $BadClus describes the whole volume as one sparse file; every other tool ignores it.
                     if (name == "$BadClus") return;
-                    // Directories carry index attributes, not file data; that is the reliable signal.
-                    if (!hasData) directory = true;
+                    if (!directory && !hasData) return;
                     if (DebugMft) Interlocked.Increment(ref parsedNamed);
+                    if (DebugMft && directory && name.Length == 1 && Interlocked.Increment(ref shortDirs) <= 8)
+                    {
+                        var hex = new StringBuilder();
+                        int from = nameValueOffset + 56;
+                        for (int i = from; i < Math.Min(end, from + 40); i++) hex.Append(buffer[i].ToString("x2"));
+                        Log("MFT short dir rec=" + record + " parent=" + parent + " flags=" + flags + " len=" + name.Length +
+                            " name=" + name + " attrEnd=" + (end - offset) + " bytes=" + hex);
+                    }
                     Interlocked.Increment(ref parsedRecords);
                     if (directory) dirs.Add(new DirRaw { Record = record, Parent = parent, Name = name });
                     else files.Add(new FileRaw { Parent = parent, Name = name, Size = size });
@@ -1240,6 +1250,13 @@ namespace DiskSort
                     parent.DirectSize += files[i].Size;
                     parent.DirectFiles++;
                     _nodes[parentId] = parent;
+                }
+
+                for (int i = 0; i < _nodes.Count; i++)
+                {
+                    DirEntry node = _nodes[i];
+                    node.Size += node.DirectSize;
+                    _nodes[i] = node;
                 }
 
                 var depth = new int[_nodes.Count];
