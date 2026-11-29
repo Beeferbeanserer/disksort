@@ -3,6 +3,8 @@
 Finds every file on a drive you pick and ranks them from biggest to smallest, like WizTree —
 but it opens as its own window and stays out of the way.
 
+![DiskSort](docs/ui-app.png)
+
 ## Install
 
 Download `DiskSort.exe` from the [latest release](../../releases/latest) and run it. One ~80 KB

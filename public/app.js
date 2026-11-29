@@ -1,6 +1,7 @@
 const $ = (selector) => document.querySelector(selector);
 
 const PAGE = 250;
+const TOP_N = 5000;
 
 const state = {
   drives: [],
@@ -11,6 +12,8 @@ const state = {
   order: "desc",
   query: "",
   shown: PAGE,
+  samples: [],
+  lastSample: null,
 };
 
 /* ------------------------------------------------------------- formatting -- */
@@ -34,6 +37,24 @@ function fmtDuration(ms) {
   if (seconds < 60) return `${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
   const minutes = Math.floor(seconds / 60);
   return `${minutes}m ${Math.round(seconds % 60)}s`;
+}
+
+function fmtRate(value) {
+  if (!Number.isFinite(value) || value <= 0) return "—";
+  if (value >= 1000) return `${Math.round(value / 1000)}k/s`;
+  return `${Math.round(value)}/s`;
+}
+
+function fmtDate(mtime) {
+  if (!mtime) return "—";
+  const date = new Date(mtime);
+  if (Number.isNaN(date.getTime())) return "—";
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  return date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    ...(sameYear ? {} : { year: "numeric" }),
+  });
 }
 
 function escapeHtml(value) {
@@ -67,58 +88,138 @@ function toast(message) {
   toastTimer = setTimeout(() => el.classList.remove("show"), 1800);
 }
 
-/* ----------------------------------------------------------------- drives -- */
+/* ------------------------------------------------------------------ types -- */
 
-function renderDrives() {
-  const host = $("#drives");
+const TYPE_GROUPS = [
+  {
+    label: "Videos",
+    color: "#3b82f6",
+    exts: ["mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "mpg", "mpeg", "bik", "usm"],
+  },
+  { label: "Images", color: "#22d3ee", exts: ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "psd", "dds", "ico"] },
+  { label: "Compressed", color: "#a78bfa", exts: ["zip", "rar", "7z", "tar", "gz", "iso", "cab", "pak", "ucas", "utoc", "vpk", "bsa"] },
+  { label: "Audio", color: "#f472b6", exts: ["mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "bnk"] },
+  { label: "Apps", color: "#fb7185", exts: ["exe", "dll", "sys", "msi", "appx", "node", "so", "lib"] },
+  { label: "Documents", color: "#f59e0b", exts: ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "epub"] },
+  { label: "Code & data", color: "#34d399", exts: ["js", "ts", "json", "py", "cs", "cpp", "h", "java", "xml", "yml", "db", "sqlite", "dat", "bin", "log"] },
+  { label: "Other", color: "#94a3b8", exts: [] },
+];
+
+function typeOf(name) {
+  const dot = name.lastIndexOf(".");
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+  if (ext) {
+    for (const group of TYPE_GROUPS) {
+      if (group.exts.includes(ext)) return group;
+    }
+  }
+  return TYPE_GROUPS[TYPE_GROUPS.length - 1];
+}
+
+function renderTypes(files) {
+  const host = $("#typeList");
   host.innerHTML = "";
-
-  if (!state.drives.length) {
-    host.innerHTML = '<p class="hint">No drives found.</p>';
+  if (!files.length) {
+    host.innerHTML = '<p class="type-empty">No files scanned yet.</p>';
     return;
   }
 
-  for (const drive of state.drives) {
-    const card = document.createElement("button");
-    const selected = drive.id === state.selected;
-    const used = Math.max(0, drive.total - drive.free);
-    const usedPct = drive.total ? Math.min(100, (used / drive.total) * 100) : 0;
-
-    card.type = "button";
-    card.className = `drive${selected ? " is-selected" : ""}`;
-    card.setAttribute("aria-pressed", selected ? "true" : "false");
-    card.innerHTML = `
-      <span class="drive-top">
-        <span class="drive-id">${escapeHtml(drive.id)}</span>
-        <span class="drive-label">${escapeHtml(drive.label)}</span>
-      </span>
-      <span class="drive-bar"><span style="width:${usedPct.toFixed(1)}%"></span></span>
-      <span class="drive-meta">${fmtBytes(drive.free)} free of ${fmtBytes(drive.total)}</span>`;
-
-    card.addEventListener("click", () => {
-      if (state.scanning) return;
-      state.selected = drive.id;
-      renderDrives();
-      updateScanButton();
-    });
-
-    host.appendChild(card);
+  const totals = new Map();
+  let grand = 0;
+  for (const file of files) {
+    const group = typeOf(file.name);
+    totals.set(group.label, (totals.get(group.label) || 0) + file.size);
+    grand += file.size;
   }
+
+  const rows = TYPE_GROUPS.filter((group) => totals.has(group.label))
+    .map((group) => ({ ...group, size: totals.get(group.label) }))
+    .sort((a, b) => b.size - a.size)
+    .slice(0, 5);
+
+  const fragment = document.createDocumentFragment();
+  for (const row of rows) {
+    const item = document.createElement("div");
+    item.className = "type-row";
+    item.innerHTML = `
+      <span class="type-dot" style="background:${row.color}"></span>
+      <span class="type-name"></span>
+      <span class="type-size">${fmtBytes(row.size)}</span>
+      <span class="type-pct">${grand ? ((row.size / grand) * 100).toFixed(1) : "0.0"}%</span>`;
+    item.querySelector(".type-name").textContent = row.label;
+    fragment.appendChild(item);
+  }
+  host.appendChild(fragment);
 }
 
+/* ------------------------------------------------------------------ drive -- */
+
 function selectedDrive() {
-  return state.drives.find((drive) => drive.id === state.selected) ?? null;
+  return state.drives.find((drive) => drive.id === state.selected) ?? state.result?.drive ?? null;
+}
+
+function paintDrive() {
+  const drive = selectedDrive();
+
+  if (!drive) {
+    $("#sideDrive").textContent = "—";
+    $("#sideDriveLabel").textContent = "No drive";
+    $("#sideDriveFree").textContent = "—";
+    $("#sideDriveTotal").textContent = "—";
+    $("#sideDriveBar").style.width = "0%";
+    return;
+  }
+
+  const used = Math.max(0, drive.total - drive.free);
+  const usedPct = drive.total ? Math.min(100, (used / drive.total) * 100) : 0;
+  const circumference = 2 * Math.PI * 48;
+
+  $("#sideDrive").textContent = drive.id;
+  $("#sideDriveLabel").textContent = drive.label;
+  $("#sideDriveFree").textContent = `${fmtBytes(drive.free)} free`;
+  $("#sideDriveTotal").textContent = `${fmtBytes(drive.total)} total`;
+  $("#sideDriveBar").style.width = `${usedPct.toFixed(1)}%`;
+
+  $("#donutPct").textContent = `${usedPct.toFixed(1)}%`;
+  $("#donutArc").style.strokeDasharray = `${((usedPct / 100) * circumference).toFixed(1)} ${circumference.toFixed(1)}`;
+  $("#usedValue").textContent = fmtBytes(used);
+  $("#freeValue").textContent = fmtBytes(drive.free);
+  $("#totalValue").textContent = fmtBytes(drive.total);
+}
+
+/* ----------------------------------------------------------------- drives -- */
+
+function renderDriveOptions() {
+  const select = $("#driveSelect");
+  select.innerHTML = "";
+
+  if (!state.drives.length) {
+    const option = document.createElement("option");
+    option.textContent = "No drives found";
+    select.appendChild(option);
+    select.disabled = true;
+    return;
+  }
+
+  select.disabled = false;
+  for (const drive of state.drives) {
+    const option = document.createElement("option");
+    option.value = drive.id;
+    option.textContent = `${drive.id}  ${drive.label} · ${fmtBytes(drive.free)} free`;
+    select.appendChild(option);
+  }
+  select.value = state.selected ?? state.drives[0].id;
 }
 
 function updateScanButton() {
   const button = $("#scan");
+  const label = $("#scanLabel");
   const drive = selectedDrive();
+
   button.disabled = state.scanning || !drive;
-  button.textContent = state.scanning
-    ? "Scanning…"
-    : drive
-      ? `Scan ${drive.id}`
-      : "Scan drive";
+  if (state.scanning) label.textContent = "Scanning…";
+  else if (state.result) label.textContent = "Scan Again";
+  else label.textContent = drive ? `Scan ${drive.id}` : "Scan drive";
 }
 
 async function loadDrives() {
@@ -129,7 +230,8 @@ async function loadDrives() {
   if (!state.drives.some((drive) => drive.id === state.selected)) {
     state.selected = state.drives[0]?.id ?? null;
   }
-  renderDrives();
+  renderDriveOptions();
+  paintDrive();
   updateScanButton();
 }
 
@@ -144,7 +246,12 @@ function beginProgress(driveId) {
   $("#pElapsed").textContent = "0s";
   $("#pNote").textContent = "Reading folders…";
   $("#stop").disabled = false;
+  state.samples = [];
+  state.lastSample = null;
+  drawActivity();
+
   hide($("#results"));
+  hide($("#emptyState"));
   hide($("#errorPanel"));
   show($("#progressPanel"));
 
@@ -162,6 +269,50 @@ function updateProgress(progress) {
   $("#pNote").textContent = `${fmtCount(progress.dirs)} folders read${
     progress.errors ? ` · ${fmtCount(progress.errors)} unreadable` : ""
   }`;
+
+  if (state.lastSample) {
+    const dt = progress.ms - state.lastSample.ms;
+    const df = progress.files - state.lastSample.files;
+    if (dt > 0 && df >= 0) {
+      state.samples.push((df / dt) * 1000);
+      if (state.samples.length > 90) state.samples.shift();
+      drawActivity();
+    }
+  }
+  state.lastSample = progress;
+}
+
+function drawActivity() {
+  const line = $("#activityLine");
+  const area = $("#activityArea");
+  const samples = state.samples;
+
+  if (samples.length < 2) {
+    line.setAttribute("d", "");
+    area.setAttribute("d", "");
+    $("#peakRate").textContent = "Peak —";
+    $("#currentRate").textContent = "Current —";
+    return;
+  }
+
+  const width = 300;
+  const height = 92;
+  const max = Math.max(...samples, 1);
+  const step = width / (samples.length - 1);
+  const points = samples.map((value, index) => {
+    const x = index * step;
+    const y = height - 6 - (value / max) * (height - 18);
+    return [x, y];
+  });
+
+  const path = points
+    .map((point, index) => `${index === 0 ? "M" : "L"}${point[0].toFixed(1)} ${point[1].toFixed(1)}`)
+    .join(" ");
+  line.setAttribute("d", path);
+  area.setAttribute("d", `${path} L${width} ${height} L0 ${height} Z`);
+
+  $("#peakRate").textContent = `Peak ${fmtRate(max)}`;
+  $("#currentRate").textContent = `Current ${fmtRate(samples[samples.length - 1])}`;
 }
 
 async function startScan() {
@@ -223,7 +374,6 @@ async function startScan() {
     } else {
       $("#errorText").textContent = error.message;
       show($("#errorPanel"));
-      $("#errorPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
   } finally {
     clearInterval(elapsedTimer);
@@ -231,24 +381,22 @@ async function startScan() {
     state.controller = null;
     updateScanButton();
     if (state.result) hide($("#progressPanel"));
+    else show($("#emptyState"));
   }
 }
 
 function finishScan(result) {
   state.result = result;
   state.shown = PAGE;
+  state.selected = result.drive.id;
   hide($("#progressPanel"));
+  hide($("#emptyState"));
   show($("#results"));
 
-  $("#statFiles").textContent = fmtCount(result.totalFiles);
-  $("#statSize").textContent = fmtBytes(result.totalBytes);
-  $("#statLargest").textContent = result.files.length ? fmtBytes(result.files[0].size) : "—";
-  $("#statTime").textContent = fmtDuration(result.durationMs);
-
   $("#resultsTitle").textContent = `Largest files on ${result.drive.id}`;
-  $("#resultsSub").textContent = `${fmtCount(result.totalFiles)} files scanned · keeping the ${fmtCount(
-    result.files.length,
-  )} largest`;
+  $("#resultsSub").textContent = `${fmtCount(result.totalFiles)} files · ${fmtBytes(
+    result.totalBytes,
+  )} · ${fmtDuration(result.durationMs)}`;
 
   const notes = [];
   notes.push(`Read-only scan finished at ${new Date(result.finishedAt).toLocaleTimeString()}.`);
@@ -257,8 +405,9 @@ function finishScan(result) {
   notes.push("Click a row to copy its full path.");
   $("#footnote").textContent = notes.join(" ");
 
+  paintDrive();
   renderRows();
-  $("#results").scrollIntoView({ behavior: "smooth", block: "start" });
+  renderTypes(result.files);
 }
 
 /* ----------------------------------------------------------------- table -- */
@@ -284,31 +433,49 @@ async function copyPath(path) {
   }
 }
 
+function fileGlyph(color) {
+  return `<span class="file-glyph" style="color:${color};background:${color}1f">
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <path d="M7 3.5h6.5L19 9v11.5H7z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+      <path d="M13.5 3.5V9H19" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+    </svg>
+  </span>`;
+}
+
 function renderRows() {
   const rowsHost = $("#rows");
   const files = visibleFiles();
   const visible = files.slice(0, state.shown);
-  const largest = state.result?.files[0]?.size || 1;
+  const drive = selectedDrive();
+  const driveTotal = drive?.total || 1;
 
   rowsHost.innerHTML = "";
   const fragment = document.createDocumentFragment();
 
-  visible.forEach((file, index) => {
+  visible.forEach((file) => {
+    const share = Math.min(100, (file.size / driveTotal) * 100);
+    const group = typeOf(file.name);
+
     const row = document.createElement("div");
     row.className = "row";
     row.title = "Copy full path";
     row.innerHTML = `
-      <span class="rank">${index + 1}</span>
-      <span class="file">
-        <span class="file-name"></span>
-        <span class="file-path"></span>
+      <span class="row-name">
+        ${fileGlyph(group.color)}
+        <span class="file-text">
+          <span class="file-name"></span>
+          <span class="file-path"></span>
+        </span>
       </span>
-      <span class="bar"><span></span></span>
-      <span class="size">${fmtBytes(file.size)}</span>`;
+      <span class="row-size">${fmtBytes(file.size)}</span>
+      <span class="row-pct">
+        <span class="mini-bar"><span style="width:${Math.max(0.6, (file.size / (state.result.files[0]?.size || 1)) * 100).toFixed(2)}%"></span></span>
+        <span class="pct-text">${share >= 0.1 ? share.toFixed(1) : share > 0 ? "<0.1" : "0"}%</span>
+      </span>
+      <span class="row-date">${fmtDate(file.mtime)}</span>`;
 
     row.querySelector(".file-name").textContent = file.name;
     row.querySelector(".file-path").textContent = parentOf(file.path, file.name);
-    row.querySelector(".bar span").style.width = `${Math.max(0.7, (file.size / largest) * 100).toFixed(2)}%`;
     row.addEventListener("click", () => copyPath(file.path));
     fragment.appendChild(row);
   });
@@ -322,7 +489,7 @@ function renderRows() {
   }
 
   if (!files.length) {
-    rowsHost.innerHTML = '<p class="hint" style="padding:18px 8px">No files match that filter.</p>';
+    rowsHost.innerHTML = '<p class="hint" style="padding:18px">No files match that filter.</p>';
     more.hidden = true;
   }
 }
@@ -368,26 +535,25 @@ for (const button of document.querySelectorAll("[data-theme-option]")) {
   button.addEventListener("click", () => setTheme(button.dataset.themeOption));
 }
 
-const settingsButton = $("#settingsBtn");
-const settingsMenu = $("#settingsMenu");
+/* --------------------------------------------------------------- settings -- */
+
+const settingsModal = $("#settingsModal");
+const settingsNav = $("#navSettings");
 
 function setSettingsOpen(open) {
-  settingsMenu.hidden = !open;
-  settingsButton.setAttribute("aria-expanded", String(open));
+  settingsModal.hidden = !open;
+  settingsNav.setAttribute("aria-expanded", String(open));
+  if (open) $("#closeSettings").focus();
 }
 
-settingsButton.addEventListener("click", () => setSettingsOpen(settingsMenu.hidden));
-
-document.addEventListener("click", (event) => {
-  if (settingsMenu.hidden) return;
-  if (settingsMenu.contains(event.target) || settingsButton.contains(event.target)) return;
-  setSettingsOpen(false);
-});
+settingsNav.addEventListener("click", () => setSettingsOpen(settingsModal.hidden));
+$("#closeSettings").addEventListener("click", () => setSettingsOpen(false));
+settingsModal.querySelector("[data-close-settings]").addEventListener("click", () => setSettingsOpen(false));
 
 document.addEventListener("keydown", (event) => {
-  if (event.key !== "Escape" || settingsMenu.hidden) return;
+  if (event.key !== "Escape" || settingsModal.hidden) return;
   setSettingsOpen(false);
-  settingsButton.focus();
+  settingsNav.focus();
 });
 
 /* ---------------------------------------------------------------- updates -- */
@@ -479,6 +645,16 @@ $("#stop").addEventListener("click", () => {
   state.controller?.abort();
 });
 
+$("#driveSelect").addEventListener("change", (event) => {
+  if (state.scanning) {
+    event.target.value = state.selected ?? "";
+    return;
+  }
+  state.selected = event.target.value;
+  paintDrive();
+  updateScanButton();
+});
+
 $("#refreshDrives").addEventListener("click", async () => {
   if (state.scanning) return;
   try {
@@ -506,10 +682,15 @@ $("#showMore").addEventListener("click", () => {
   renderRows();
 });
 
-loadDrives().catch((error) => {
-  $("#errorText").textContent = error.message;
-  show($("#errorPanel"));
-});
+loadDrives()
+  .then(() => {
+    if (state.result) return;
+    renderTypes([]);
+  })
+  .catch((error) => {
+    $("#errorText").textContent = error.message;
+    show($("#errorPanel"));
+  });
 
 loadAppVersion().then(() => checkForUpdates());
 setInterval(() => checkForUpdates(), 6 * 60 * 60 * 1000);

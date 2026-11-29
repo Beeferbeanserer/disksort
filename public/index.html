@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="color-scheme" content="light" />
+    <meta name="color-scheme" content="dark" />
     <title>DiskSort — find your biggest files</title>
     <script>
       (() => {
@@ -17,193 +17,279 @@
                 : "light";
           document.documentElement.dataset.theme = theme;
         } catch {
-          document.documentElement.dataset.theme = "light";
+          document.documentElement.dataset.theme = "dark";
         }
       })();
     </script>
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%235b5bd6'/%3E%3Crect x='6' y='12' width='3' height='6' rx='1.5' fill='white'/%3E%3Crect x='10.5' y='8' width='3' height='10' rx='1.5' fill='white' opacity='.75'/%3E%3Crect x='15' y='5' width='3' height='13' rx='1.5' fill='white' opacity='.5'/%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%237c5cff'/%3E%3Crect x='6' y='12' width='3' height='6' rx='1.5' fill='white'/%3E%3Crect x='10.5' y='8' width='3' height='10' rx='1.5' fill='white' opacity='.78'/%3E%3Crect x='15' y='5' width='3' height='13' rx='1.5' fill='white' opacity='.52'/%3E%3C/svg%3E"
     />
     <link rel="stylesheet" href="/style.css" />
   </head>
   <body>
-    <div class="wrap">
-      <header class="topbar">
+    <div class="app">
+      <aside class="sidebar">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none">
-              <rect x="4" y="13" width="4" height="7" rx="1.4" fill="currentColor" />
-              <rect x="10" y="9" width="4" height="11" rx="1.4" fill="currentColor" opacity=".72" />
-              <rect x="16" y="5" width="4" height="15" rx="1.4" fill="currentColor" opacity=".45" />
+              <circle cx="10.5" cy="10.5" r="5.2" stroke="currentColor" stroke-width="1.9" />
+              <path d="M14.6 14.6L19 19" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
             </svg>
           </span>
-          DiskSort
+          <span>DiskSort</span>
         </div>
-        <div class="topbar-right">
-          <span class="local-badge"><span class="pulse"></span>Runs locally</span>
-          <button
-            id="settingsBtn"
-            class="icon-btn"
-            type="button"
-            aria-label="Settings"
-            aria-expanded="false"
-            aria-controls="settingsMenu"
-          >
+
+        <nav class="nav" aria-label="Main">
+          <button class="nav-item is-active" id="navScan" type="button" aria-current="page">
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
-                d="M4 7h9M18.5 7H20M4 12h2M10.5 12H20M4 17h8M16.5 17H20"
+                d="M4 10.5L12 4l8 6.5V19a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 19v-8.5Z"
                 stroke="currentColor"
-                stroke-width="1.8"
-                stroke-linecap="round"
+                stroke-width="1.7"
+                stroke-linejoin="round"
               />
-              <circle cx="15.5" cy="7" r="2.1" stroke="currentColor" stroke-width="1.8" />
-              <circle cx="8" cy="12" r="2.1" stroke="currentColor" stroke-width="1.8" />
-              <circle cx="14" cy="17" r="2.1" stroke="currentColor" stroke-width="1.8" />
+              <path d="M9.5 20.5v-6h5v6" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
             </svg>
-            <span id="settingsDot" class="dot" hidden></span>
+            <span>Scan</span>
           </button>
 
-          <div id="settingsMenu" class="settings" hidden>
-            <div class="settings-head">Settings</div>
-            <div class="setting">
-              <div class="setting-copy">
-                <span class="setting-title">Appearance</span>
-                <span class="setting-sub">Light, dark, or follow your system</span>
-              </div>
-              <div class="segmented" role="radiogroup" aria-label="Appearance">
-                <button type="button" role="radio" data-theme-option="system" aria-checked="false">
-                  System
-                </button>
-                <button type="button" role="radio" data-theme-option="light" aria-checked="false">
-                  Light
-                </button>
-                <button type="button" role="radio" data-theme-option="dark" aria-checked="false">
-                  Dark
-                </button>
+          <button class="nav-item" id="navSettings" type="button">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M4 7h8M17 7h3M4 12h3M12 12h8M4 17h9M18 17h2"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+              />
+              <circle cx="14.5" cy="7" r="2.1" stroke="currentColor" stroke-width="1.7" />
+              <circle cx="9.5" cy="12" r="2.1" stroke="currentColor" stroke-width="1.7" />
+              <circle cx="15.5" cy="17" r="2.1" stroke="currentColor" stroke-width="1.7" />
+            </svg>
+            <span>Settings</span>
+            <span id="settingsDot" class="dot" hidden></span>
+          </button>
+        </nav>
+
+        <div class="sidebar-foot">
+          <div class="drive-card" id="driveCard">
+            <div class="drive-card-top">
+              <span class="drive-glyph" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none">
+                  <rect x="3" y="5" width="18" height="9" rx="2.2" stroke="currentColor" stroke-width="1.6" />
+                  <path d="M3 14h18v3.4A2.6 2.6 0 0 1 18.4 20H5.6A2.6 2.6 0 0 1 3 17.4V14Z" stroke="currentColor" stroke-width="1.6" />
+                  <circle cx="17" cy="17" r="1" fill="currentColor" />
+                </svg>
+              </span>
+              <div class="drive-card-text">
+                <strong id="sideDrive">—</strong>
+                <span id="sideDriveLabel">No drive</span>
               </div>
             </div>
-
-            <div class="setting">
-              <div class="setting-row">
-                <div class="setting-copy">
-                  <span class="setting-title">Updates</span>
-                  <span class="setting-sub" id="updateStatus">Version …</span>
-                </div>
-                <div class="update-actions">
-                  <button id="checkUpdate" class="ghost tiny" type="button">Check</button>
-                  <button id="installUpdate" class="primary tiny" type="button" hidden>Update</button>
-                </div>
-              </div>
+            <div class="drive-card-bar"><span id="sideDriveBar"></span></div>
+            <div class="drive-card-foot">
+              <span id="sideDriveFree">—</span>
+              <span id="sideDriveTotal">—</span>
             </div>
           </div>
         </div>
-      </header>
+      </aside>
 
-      <section class="hero">
-        <h1>What’s eating your drive?</h1>
-        <p>
-          Pick a drive and DiskSort ranks every file on it from biggest to smallest.
-          Read-only — nothing on your disk is changed.
-        </p>
-      </section>
+      <main class="main">
+        <header class="topbar">
+          <label class="drive-select">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="3" y="5" width="18" height="9" rx="2.2" stroke="currentColor" stroke-width="1.6" />
+              <path d="M3 14h18v3.4A2.6 2.6 0 0 1 18.4 20H5.6A2.6 2.6 0 0 1 3 17.4V14Z" stroke="currentColor" stroke-width="1.6" />
+              <circle cx="17" cy="17" r="1" fill="currentColor" />
+            </svg>
+            <select id="driveSelect" aria-label="Drive to scan"></select>
+          </label>
 
-      <section class="panel" aria-labelledby="drivesHeading">
-        <div class="panel-head">
-          <h2 id="drivesHeading">Choose a drive</h2>
-          <button id="refreshDrives" class="link-btn" type="button">Refresh</button>
-        </div>
-        <div id="drives" class="drives" aria-label="Drives"></div>
-        <div class="panel-foot">
-          <button id="scan" class="primary" type="button" disabled>Scan drive</button>
-          <span class="hint" id="scanHint">Large drives can take a minute. You can stop any time.</span>
-        </div>
-      </section>
+          <div class="topbar-actions">
+            <button id="refreshDrives" class="ghost" type="button" title="Refresh drive list">Refresh</button>
+            <button id="scan" class="primary" type="button" disabled>
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M19 12a7 7 0 1 1-2.1-5"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                />
+                <path d="M19 4.5V9h-4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span id="scanLabel">Scan drive</span>
+            </button>
+          </div>
+        </header>
 
-      <section id="progressPanel" class="panel progress" hidden aria-live="polite">
-        <div class="progress-head">
-          <div>
+        <section id="progressPanel" class="panel progress" hidden aria-live="polite">
+          <div class="progress-copy">
             <div class="eyebrow">Scanning <span id="scanDrive"></span></div>
             <div class="progress-numbers">
-              <span><strong id="pFiles">0</strong> files</span>
+              <strong id="pFiles">0</strong>
               <span class="sep"></span>
-              <span><strong id="pBytes">0 B</strong></span>
+              <span id="pBytes">0 B</span>
               <span class="sep"></span>
               <span id="pElapsed">0s</span>
             </div>
+            <p class="hint" id="pNote">Reading folders…</p>
           </div>
           <button id="stop" class="ghost" type="button">Stop</button>
-        </div>
-        <div class="shimmer"><span></span></div>
-        <p class="hint" id="pNote">Reading folders…</p>
-      </section>
+          <div class="shimmer"><span></span></div>
+        </section>
 
-      <section id="results" hidden aria-labelledby="resultsTitle">
-        <div class="stats">
-          <div class="stat">
-            <span class="stat-label">Files scanned</span>
-            <span class="stat-value" id="statFiles">—</span>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Total size</span>
-            <span class="stat-value" id="statSize">—</span>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Largest file</span>
-            <span class="stat-value" id="statLargest">—</span>
-          </div>
-          <div class="stat">
-            <span class="stat-label">Scan time</span>
-            <span class="stat-value" id="statTime">—</span>
-          </div>
-        </div>
-
-        <div class="panel">
-          <div class="results-head">
-            <div>
-              <h2 id="resultsTitle">Largest files</h2>
-              <p class="sub" id="resultsSub"></p>
-            </div>
-            <div class="tools">
-              <div class="search">
-                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-                  <circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.8" />
-                  <path d="M16 16l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-                </svg>
-                <input id="search" type="search" placeholder="Filter by name or path" aria-label="Filter files" />
+        <section id="results" class="content" hidden aria-labelledby="resultsTitle">
+          <div class="table-card">
+            <div class="table-head">
+              <div class="table-title">
+                <h1 id="resultsTitle">Largest files</h1>
+                <p class="sub" id="resultsSub"></p>
               </div>
-              <select id="sort" aria-label="Sort order">
-                <option value="desc">Largest first</option>
-                <option value="asc">Smallest first</option>
-              </select>
+              <div class="tools">
+                <div class="search">
+                  <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.8" />
+                    <path d="M16 16l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                  </svg>
+                  <input id="search" type="search" placeholder="Search files" aria-label="Search files" />
+                </div>
+                <select id="sort" aria-label="Sort order">
+                  <option value="desc">Largest first</option>
+                  <option value="asc">Smallest first</option>
+                </select>
+              </div>
             </div>
-          </div>
 
-          <div class="table">
             <div class="th">
-              <span>#</span>
-              <span>File</span>
-              <span class="th-bar">Size</span>
-              <span class="th-size">Bytes</span>
+              <span>Name</span>
+              <span class="right">Size</span>
+              <span class="right">% of Drive</span>
+              <span class="right">Modified</span>
             </div>
+
             <div id="rows" class="rows"></div>
+
             <div id="more" class="more" hidden>
               <button id="showMore" class="ghost" type="button">Show more</button>
             </div>
+            <p class="footnote" id="footnote"></p>
           </div>
-          <p class="footnote" id="footnote"></p>
+
+          <aside class="rail">
+            <div class="card donut-card">
+              <div class="donut">
+                <svg viewBox="0 0 120 120" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="donutGradient" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stop-color="#a78bfa" />
+                      <stop offset="100%" stop-color="#6d5cff" />
+                    </linearGradient>
+                  </defs>
+                  <circle class="donut-track" cx="60" cy="60" r="48" />
+                  <circle class="donut-arc" id="donutArc" cx="60" cy="60" r="48" />
+                </svg>
+                <div class="donut-center">
+                  <strong id="donutPct">—</strong>
+                  <span>of drive</span>
+                </div>
+              </div>
+              <div class="legend">
+                <div class="legend-row">
+                  <i class="swatch used"></i>
+                  <span>Used Space</span>
+                  <strong id="usedValue">—</strong>
+                </div>
+                <div class="legend-row">
+                  <i class="swatch free"></i>
+                  <span>Free Space</span>
+                  <strong id="freeValue">—</strong>
+                </div>
+                <div class="legend-total">
+                  <span>Total Size</span>
+                  <strong id="totalValue">—</strong>
+                </div>
+              </div>
+            </div>
+
+            <div class="card activity-card">
+              <div class="card-head">
+                <div>
+                  <h2>Scan Activity</h2>
+                  <p class="card-sub">files per second</p>
+                </div>
+                <div class="activity-numbers">
+                  <span id="peakRate">Peak —</span>
+                  <span id="currentRate">Current —</span>
+                </div>
+              </div>
+              <svg id="activityChart" class="activity" viewBox="0 0 300 92" preserveAspectRatio="none">
+                <path id="activityArea" class="activity-area" d="" />
+                <path id="activityLine" class="activity-line" d="" />
+              </svg>
+            </div>
+
+            <div class="card types-card">
+              <h2>Top File Types</h2>
+              <div id="typeList" class="type-list"></div>
+            </div>
+          </aside>
+        </section>
+
+        <section id="emptyState" class="empty">
+          <div class="empty-inner">
+            <h1>What’s eating your drive?</h1>
+            <p>
+              Pick a drive and DiskSort ranks every file on it from biggest to smallest.
+              Read-only — nothing on your disk is changed.
+            </p>
+          </div>
+        </section>
+
+        <section id="errorPanel" class="panel error" hidden aria-live="assertive">
+          <h2>Scan failed</h2>
+          <p id="errorText"></p>
+        </section>
+      </main>
+    </div>
+
+    <div id="settingsModal" class="modal" hidden>
+      <div class="modal-backdrop" data-close-settings></div>
+      <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+        <div class="modal-head">
+          <h2 id="settingsTitle">Settings</h2>
+          <button id="closeSettings" class="icon-btn" type="button" aria-label="Close settings">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+            </svg>
+          </button>
         </div>
-      </section>
 
-      <section id="errorPanel" class="panel error" hidden aria-live="assertive">
-        <h2>Scan failed</h2>
-        <p id="errorText"></p>
-      </section>
+        <div class="setting">
+          <div class="setting-copy">
+            <span class="setting-title">Appearance</span>
+            <span class="setting-sub">Light, dark, or follow your system</span>
+          </div>
+          <div class="segmented" role="radiogroup" aria-label="Appearance">
+            <button type="button" role="radio" data-theme-option="system" aria-checked="false">System</button>
+            <button type="button" role="radio" data-theme-option="light" aria-checked="false">Light</button>
+            <button type="button" role="radio" data-theme-option="dark" aria-checked="false">Dark</button>
+          </div>
+        </div>
 
-      <footer class="site-foot">
-        DiskSort reads file metadata only. Symbolic links are skipped and unreadable
-        folders are counted, not followed.
-      </footer>
+        <div class="setting">
+          <div class="setting-row">
+            <div class="setting-copy">
+              <span class="setting-title">Updates</span>
+              <span class="setting-sub" id="updateStatus">Version …</span>
+            </div>
+            <div class="update-actions">
+              <button id="checkUpdate" class="ghost tiny" type="button">Check</button>
+              <button id="installUpdate" class="primary tiny" type="button" hidden>Update</button>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
