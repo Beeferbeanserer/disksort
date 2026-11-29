@@ -12,6 +12,9 @@ const args = [
   "--compile",
   "--minify",
   "--target=bun-windows-x64",
+  // Without this the exe opens a console window that prints the server line
+  // and takes the app down when it is closed.
+  "--windows-hide-console",
   "--outfile",
   "dist/DiskSort.exe",
 ];

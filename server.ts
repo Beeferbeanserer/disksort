@@ -1,3 +1,4 @@
+import { dlopen, FFIType, ptr } from "bun:ffi";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -12,7 +13,7 @@ const DIR_WORKERS = 24;
 const STAT_BATCH = 32;
 
 const APP_ID = "disksort";
-const VERSION = "1.0.3";
+const VERSION = "1.0.4";
 const REPO = "Beeferbeanserer/disksort";
 const RELEASES_URL = `https://github.com/${REPO}/releases`;
 const UPDATE_MANIFEST =
@@ -60,36 +61,141 @@ async function probeWindowsDrive(letter: string): Promise<Drive | null> {
   }
 }
 
-async function windowsDrives(): Promise<Drive[]> {
+type WinApi = {
+  symbols: {
+    GetLogicalDrives: () => number;
+    GetDriveTypeW: (root: unknown) => number;
+    GetDiskFreeSpaceExW: (
+      root: unknown,
+      freeToCaller: unknown,
+      total: unknown,
+      totalFree: unknown,
+    ) => number;
+    GetVolumeInformationW: (
+      root: unknown,
+      name: unknown,
+      nameSize: number,
+      serial: unknown,
+      maxComponent: unknown,
+      flags: unknown,
+      fsName: unknown,
+      fsNameSize: number,
+    ) => number;
+  };
+};
+
+let winApi: WinApi | null | undefined;
+
+/** kernel32 directly, so listing drives never opens a console window. */
+function windowsApi(): WinApi | null {
+  if (winApi !== undefined) return winApi;
   try {
-    const proc = Bun.spawn(
-      [
-        "powershell.exe",
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        "Get-CimInstance -ClassName Win32_LogicalDisk | Select-Object DeviceID,VolumeName,Size,FreeSpace | ConvertTo-Json -Compress",
-      ],
-      { stdout: "pipe", stderr: "ignore" },
-    );
-    const text = await new Response(proc.stdout).text();
-    const code = await proc.exited;
-    if (code === 0 && text.trim()) {
-      const parsed = JSON.parse(text);
-      const list = Array.isArray(parsed) ? parsed : [parsed];
-      const drives: Drive[] = list
-        .map((d: { DeviceID?: string; VolumeName?: string; Size?: number; FreeSpace?: number }) => ({
-          id: String(d.DeviceID ?? "").replace(/\\$/, ""),
-          label: d.VolumeName ? String(d.VolumeName) : "Local Disk",
-          total: Number(d.Size ?? 0),
-          free: Number(d.FreeSpace ?? 0),
-        }))
-        .filter((d) => d.id.length > 0 && d.total > 0);
-      if (drives.length) return drives.sort((a, b) => a.id.localeCompare(b.id));
-    }
+    winApi = dlopen("kernel32.dll", {
+      GetLogicalDrives: { returns: FFIType.u32, args: [] },
+      GetDriveTypeW: { returns: FFIType.u32, args: [FFIType.ptr] },
+      GetDiskFreeSpaceExW: {
+        returns: FFIType.i32,
+        args: [FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.ptr],
+      },
+      GetVolumeInformationW: {
+        returns: FFIType.i32,
+        args: [
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.u32,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.ptr,
+          FFIType.u32,
+        ],
+      },
+    }) as unknown as WinApi;
   } catch {
-    // Fall through to probing drive letters directly.
+    winApi = null;
   }
+  return winApi;
+}
+
+function utf16Path(letter: string): Buffer {
+  return Buffer.from(`${letter}:\\\0`, "utf16le");
+}
+
+function windowsDrivesFromApi(): Drive[] {
+  const api = windowsApi();
+  if (!api) return [];
+
+  let mask = 0;
+  try {
+    mask = api.symbols.GetLogicalDrives();
+  } catch {
+    return [];
+  }
+
+  const nameBuffer = new Uint16Array(261);
+  const serial = new Uint32Array(1);
+  const maxComponent = new Uint32Array(1);
+  const flags = new Uint32Array(1);
+  const fileSystem = new Uint16Array(32);
+  const freeToCaller = new BigInt64Array(1);
+  const total = new BigInt64Array(1);
+  const totalFree = new BigInt64Array(1);
+  const drives: Drive[] = [];
+
+  for (let index = 0; index < 26; index++) {
+    if (!(mask & (1 << index))) continue;
+    const letter = String.fromCharCode(65 + index);
+    const root = utf16Path(letter);
+
+    let probe = 0;
+    try {
+      probe = api.symbols.GetDiskFreeSpaceExW(
+        ptr(root),
+        ptr(freeToCaller),
+        ptr(total),
+        ptr(totalFree),
+      );
+    } catch {
+      continue;
+    }
+    if (!probe || !total[0]) continue;
+
+    let label = "";
+    try {
+      const named = api.symbols.GetVolumeInformationW(
+        ptr(root),
+        ptr(nameBuffer),
+        nameBuffer.length,
+        ptr(serial),
+        ptr(maxComponent),
+        ptr(flags),
+        ptr(fileSystem),
+        fileSystem.length,
+      );
+      if (named) {
+        for (const code of nameBuffer) {
+          if (!code) break;
+          label += String.fromCharCode(code);
+        }
+      }
+    } catch {
+      label = "";
+    }
+
+    drives.push({
+      id: `${letter}:`,
+      label: label || "Local Disk",
+      total: Number(total[0]),
+      free: Number(totalFree[0]),
+    });
+  }
+
+  return drives;
+}
+
+async function windowsDrives(): Promise<Drive[]> {
+  const listed = windowsDrivesFromApi();
+  if (listed.length) return listed.sort((a, b) => a.id.localeCompare(b.id));
 
   const probed: Drive[] = [];
   for (const letter of "CDEFGHIJKLMNOPQRSTUVWXYZAB") {
