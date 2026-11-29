@@ -1314,6 +1314,46 @@ body {
   white-space: nowrap;
 }
 
+.files-toggle {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  margin-left: 4px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.files-toggle:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.files-toggle.is-open {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: transparent;
+}
+
+.files-toggle.is-open:hover {
+  background: var(--hover);
+}
+
+.node-ext {
+  flex: none;
+  color: var(--faint);
+  font-size: 12px;
+}
+
 .risk-badge {
   display: inline-flex;
   flex: none;

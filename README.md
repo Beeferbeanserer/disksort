@@ -1,9 +1,11 @@
 # DiskSort
 
 Maps every folder on a drive you pick, biggest first, and lets you drill into each one — like
-WizTree's tree, but it opens as its own window and stays out of the way.
+WizTree's tree, but it opens as its own window and stays out of the way. The arrow beside a folder
+opens its subfolders; the **+** beside it lists the files sitting directly in that folder (name,
+extension and size).
 
-![DiskSort](docs/ui-tree.png)
+![DiskSort](docs/ui-files.png)
 
 ## Install
 

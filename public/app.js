@@ -17,6 +17,7 @@ const state = {
   children: new Map(),
   files: new Map(),
   expanded: new Set(),
+  showFiles: new Set(),
   searchResults: null,
   searching: false,
   searchTimer: null,
@@ -334,6 +335,7 @@ async function startScan() {
   state.children = new Map();
   state.files = new Map();
   state.expanded = new Set();
+  state.showFiles = new Set();
   state.searchResults = null;
   state.searching = false;
   $("#search").value = "";
@@ -405,6 +407,7 @@ async function finishScan(result) {
   state.children = new Map();
   state.files = new Map();
   state.expanded = new Set();
+  state.showFiles = new Set();
   state.query = "";
   state.searchResults = null;
   state.searching = false;
@@ -436,7 +439,7 @@ async function finishScan(result) {
   notes.push(`Read-only scan finished at ${new Date(result.finishedAt).toLocaleTimeString()}.`);
   if (result.errors) notes.push(`${fmtCount(result.errors)} folders were unreadable.`);
   if (result.symlinks) notes.push(`${fmtCount(result.symlinks)} symbolic links skipped.`);
-  notes.push("Click the arrow to open a folder, click a name to copy its path, right-click to delete.");
+  notes.push("Arrow opens a folder's subfolders, + shows its files, click a name to copy its path, right-click to delete.");
   $("#footnote").textContent = notes.join(" ");
 
   paintDrive();
@@ -490,6 +493,26 @@ async function loadChildren(id) {
   return children;
 }
 
+async function toggleFiles(node) {
+  if (state.showFiles.has(node.id)) {
+    state.showFiles.delete(node.id);
+    renderRows();
+    return;
+  }
+
+  state.showFiles.add(node.id);
+  renderRows();
+  if (state.children.has(node.id)) return;
+
+  try {
+    await loadChildren(node.id);
+  } catch (error) {
+    state.showFiles.delete(node.id);
+    toast(error.message);
+  }
+  renderRows();
+}
+
 async function toggleNode(node) {
   if (state.expanded.has(node.id)) {
     state.expanded.delete(node.id);
@@ -519,7 +542,10 @@ function treeRows() {
   const direction = state.order === "asc" ? 1 : -1;
 
   const walk = (node, depth) => {
-    if (!state.expanded.has(node.id)) return;
+    const foldersOpen = state.expanded.has(node.id);
+    const filesOpen = state.showFiles.has(node.id);
+    if (!foldersOpen && !filesOpen) return;
+
     const children = state.children.get(node.id);
     if (!children) {
       rows.push({ loading: true, depth });
@@ -527,10 +553,15 @@ function treeRows() {
     }
 
     const files = state.files.get(node.id) || [];
-    const items = children.map((child) => ({ node: child, depth, parentSize: node.size || 1 }));
-    for (const file of files) items.push({ node: file, depth, parentSize: node.size || 1 });
+    const items = [];
+    if (foldersOpen) {
+      for (const child of children) items.push({ node: child, depth, parentSize: node.size || 1 });
+    }
+    if (filesOpen) {
+      for (const file of files) items.push({ node: file, depth, parentSize: node.size || 1 });
+    }
 
-    if (node.childCount > children.length) {
+    if (foldersOpen && node.childCount > children.length) {
       items.push({
         depth,
         parentSize: node.size || 1,
@@ -545,7 +576,7 @@ function treeRows() {
         },
       });
     }
-    if (node.directCount > files.length) {
+    if (filesOpen && node.directCount > files.length) {
       items.push({
         depth,
         parentSize: node.size || 1,
@@ -633,8 +664,13 @@ function riskBadge(node) {
 function makeRow(node, depth, parentSize, matchPath) {
   const file = Boolean(node.isFile);
   const note = Boolean(node.isNote);
-  const canExpand = !matchPath && !file && !note && (node.childCount > 0 || node.directCount > 0);
+  const canExpand = !matchPath && !file && !note && node.childCount > 0;
   const open = canExpand && state.expanded.has(node.id);
+  const dot = file ? node.name.lastIndexOf(".") : -1;
+  const baseName = dot > 0 ? node.name.slice(0, dot) : node.name;
+  const extension = dot > 0 ? node.name.slice(dot) : "";
+  const filesOpen = !matchPath && !file && !note && state.showFiles.has(node.id);
+  const hasFiles = !matchPath && !file && !note && (node.directCount || 0) > 0;
 
   const row = document.createElement("div");
   row.className = file ? "row is-file" : note ? "row is-note" : "row";
@@ -656,15 +692,24 @@ function makeRow(node, depth, parentSize, matchPath) {
       <span class="node-text">
         <span class="node-line">
           <span class="node-name"></span>
+          ${extension ? '<span class="node-ext"></span>' : ""}
           ${note ? "" : riskBadge(node)}
         </span>
         ${matchPath ? '<span class="node-path"></span>' : ""}
       </span>
+      ${
+        hasFiles
+          ? `<button class="files-toggle${filesOpen ? " is-open" : ""}" type="button" title="${filesOpen ? "Hide" : "Show"} the ${fmtCount(
+              node.directCount,
+            )} files in this folder" aria-label="${filesOpen ? "Hide" : "Show"} files in this folder">${filesOpen ? "–" : "+"}</button>`
+          : ""
+      }
     </span>
     <span class="row-pct">${matchPath || note ? "" : '<span class="mini-bar"><span></span></span><span class="pct-text"></span>'}</span>
     <span class="row-size"></span>`;
 
-  row.querySelector(".node-name").textContent = node.name;
+  row.querySelector(".node-name").textContent = baseName;
+  if (extension) row.querySelector(".node-ext").textContent = extension;
   if (matchPath) row.querySelector(".node-path").textContent = matchPath;
   row.querySelector(".row-size").textContent = note ? "" : fmtBytes(node.size);
 
@@ -1071,6 +1116,12 @@ $("#sort").addEventListener("change", (event) => {
 $("#rows").addEventListener("click", (event) => {
   const row = event.target.closest(".row");
   if (!row || !row.dataset.id) return;
+
+  if (event.target.closest(".files-toggle")) {
+    const node = rowData.get(row)?.node;
+    if (node) toggleFiles(node);
+    return;
+  }
 
   if (event.target.closest(".caret")) {
     const node = state.byId.get(Number(row.dataset.id));

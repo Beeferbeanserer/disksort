@@ -51,7 +51,7 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.9"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.10"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
         private const int ChildLimit = 5000;
