@@ -17,7 +17,7 @@ const state = {
   children: new Map(),
   files: new Map(),
   expanded: new Set(),
-  showFiles: new Set(),
+  openGroups: new Set(),
   searchResults: null,
   searching: false,
   searchTimer: null,
@@ -335,7 +335,7 @@ async function startScan() {
   state.children = new Map();
   state.files = new Map();
   state.expanded = new Set();
-  state.showFiles = new Set();
+  state.openGroups = new Set();
   state.searchResults = null;
   state.searching = false;
   $("#search").value = "";
@@ -407,7 +407,7 @@ async function finishScan(result) {
   state.children = new Map();
   state.files = new Map();
   state.expanded = new Set();
-  state.showFiles = new Set();
+  state.openGroups = new Set();
   state.query = "";
   state.searchResults = null;
   state.searching = false;
@@ -439,7 +439,7 @@ async function finishScan(result) {
   notes.push(`Read-only scan finished at ${new Date(result.finishedAt).toLocaleTimeString()}.`);
   if (result.errors) notes.push(`${fmtCount(result.errors)} folders were unreadable.`);
   if (result.symlinks) notes.push(`${fmtCount(result.symlinks)} symbolic links skipped.`);
-  notes.push("Arrow opens a folder's subfolders, + shows its files, click a name to copy its path, right-click to delete.");
+  notes.push("Arrow opens a folder's subfolders, the + on a [N Files in …] row lists them, click a name to copy its path, right-click to delete.");
   $("#footnote").textContent = notes.join(" ");
 
   paintDrive();
@@ -493,23 +493,9 @@ async function loadChildren(id) {
   return children;
 }
 
-async function toggleFiles(node) {
-  if (state.showFiles.has(node.id)) {
-    state.showFiles.delete(node.id);
-    renderRows();
-    return;
-  }
-
-  state.showFiles.add(node.id);
-  renderRows();
-  if (state.children.has(node.id)) return;
-
-  try {
-    await loadChildren(node.id);
-  } catch (error) {
-    state.showFiles.delete(node.id);
-    toast(error.message);
-  }
+function toggleGroup(folderId) {
+  if (state.openGroups.has(folderId)) state.openGroups.delete(folderId);
+  else state.openGroups.add(folderId);
   renderRows();
 }
 
@@ -542,9 +528,7 @@ function treeRows() {
   const direction = state.order === "asc" ? 1 : -1;
 
   const walk = (node, depth) => {
-    const foldersOpen = state.expanded.has(node.id);
-    const filesOpen = state.showFiles.has(node.id);
-    if (!foldersOpen && !filesOpen) return;
+    if (!state.expanded.has(node.id)) return;
 
     const children = state.children.get(node.id);
     if (!children) {
@@ -553,15 +537,26 @@ function treeRows() {
     }
 
     const files = state.files.get(node.id) || [];
-    const items = [];
-    if (foldersOpen) {
-      for (const child of children) items.push({ node: child, depth, parentSize: node.size || 1 });
-    }
-    if (filesOpen) {
-      for (const file of files) items.push({ node: file, depth, parentSize: node.size || 1 });
+    const items = children.map((child) => ({ node: child, depth, parentSize: node.size || 1 }));
+
+    if (node.directCount > 0) {
+      const basePath = nodePath(node);
+      items.push({
+        depth,
+        parentSize: node.size || 1,
+        node: {
+          id: `files:${node.id}`,
+          name: `[${fmtCount(node.directCount)} Files in ${basePath.endsWith("\\") ? basePath : `${basePath}\\`}]`,
+          size: node.directSize || 0,
+          parentId: node.id,
+          childCount: 0,
+          directCount: 0,
+          isGroup: true,
+        },
+      });
     }
 
-    if (foldersOpen && node.childCount > children.length) {
+    if (node.childCount > children.length) {
       items.push({
         depth,
         parentSize: node.size || 1,
@@ -576,25 +571,36 @@ function treeRows() {
         },
       });
     }
-    if (filesOpen && node.directCount > files.length) {
-      items.push({
-        depth,
-        parentSize: node.size || 1,
-        node: {
-          id: `morefiles:${node.id}`,
-          name: `… ${fmtCount(node.directCount - files.length)} smaller files not listed`,
-          size: 0,
-          parentId: node.id,
-          childCount: 0,
-          directCount: 0,
-          isNote: true,
-        },
-      });
-    }
 
     items.sort((a, b) => (a.node.size - b.node.size) * direction);
+
+    const groupOpen = state.openGroups.has(node.id);
     for (const item of items) {
       rows.push(item);
+
+      if (item.node.isGroup) {
+        if (!groupOpen) continue;
+        for (const file of files) {
+          rows.push({ node: file, depth: depth + 1, parentSize: node.directSize || 1 });
+        }
+        if (files.length < node.directCount) {
+          rows.push({
+            depth: depth + 1,
+            parentSize: node.directSize || 1,
+            node: {
+              id: `morefiles:${node.id}`,
+              name: `… ${fmtCount(node.directCount - files.length)} smaller files not listed`,
+              size: 0,
+              parentId: node.id,
+              childCount: 0,
+              directCount: 0,
+              isNote: true,
+            },
+          });
+        }
+        continue;
+      }
+
       if (!item.node.isFile && !item.node.isNote) walk(item.node, depth + 1);
     }
   };
@@ -647,6 +653,8 @@ const FOLDER_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><pat
 
 const FILE_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 3.5h6.4L19 9.1v11.4H7z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" /><path d="M13.4 3.5V9H19" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" /></svg>`;
 
+const GROUP_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 5.5h8.6L18 9.9v8.6H5z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" /><path d="M9 2.8h8.4L21.5 6.9v8.4" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" opacity=".55" /></svg>`;
+
 const WARN_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.6 21 19.5H3L12 3.6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" /><path d="M12 9.4v4.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" /><circle cx="12" cy="16.4" r="1" fill="currentColor" /></svg>`;
 
 const TRASH_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4.5 7h15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M9.5 7V5.2A1.2 1.2 0 0 1 10.7 4h2.6a1.2 1.2 0 0 1 1.2 1.2V7" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M6.5 7l.8 11.3A1.7 1.7 0 0 0 9 20h6a1.7 1.7 0 0 0 1.7-1.7L17.5 7" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>`;
@@ -664,46 +672,53 @@ function riskBadge(node) {
 function makeRow(node, depth, parentSize, matchPath) {
   const file = Boolean(node.isFile);
   const note = Boolean(node.isNote);
-  const canExpand = !matchPath && !file && !note && node.childCount > 0;
+  const group = Boolean(node.isGroup);
+  const groupOpen = group && state.openGroups.has(node.parentId);
+  const canExpand = !matchPath && !file && !note && !group && node.childCount > 0;
   const open = canExpand && state.expanded.has(node.id);
   const dot = file ? node.name.lastIndexOf(".") : -1;
   const baseName = dot > 0 ? node.name.slice(0, dot) : node.name;
   const extension = dot > 0 ? node.name.slice(dot) : "";
-  const filesOpen = !matchPath && !file && !note && state.showFiles.has(node.id);
-  const hasFiles = !matchPath && !file && !note && (node.directCount || 0) > 0;
 
   const row = document.createElement("div");
-  row.className = file ? "row is-file" : note ? "row is-note" : "row";
+  row.className = group ? "row is-group" : file ? "row is-file" : note ? "row is-note" : "row";
   row.dataset.id = String(node.id);
-  row.title = matchPath ? "Copy full path" : "Click to copy the path, right-click to delete";
+  row.title = group
+    ? groupOpen
+      ? "Hide these files"
+      : "Show these files"
+    : matchPath
+      ? "Copy full path"
+      : "Click to copy the path, right-click to delete";
 
   const indent = Math.max(0, depth) * 16;
   row.innerHTML = `
     <span class="row-name">
       <span class="tree-indent" style="width:${indent}px" aria-hidden="true"></span>
       ${
-        canExpand
-          ? `<button class="caret${open ? " is-open" : ""}" type="button" aria-label="${
-              open ? "Collapse" : "Expand"
-            }">${CARET_SVG}</button>`
-          : '<span class="caret-spacer" aria-hidden="true"></span>'
+        group
+          ? `<button class="files-toggle${groupOpen ? " is-open" : ""}" type="button" aria-label="${
+              groupOpen ? "Hide" : "Show"
+            } these files">${groupOpen ? "–" : "+"}</button>`
+          : canExpand
+            ? `<button class="caret${open ? " is-open" : ""}" type="button" aria-label="${
+                open ? "Collapse" : "Expand"
+              }">${CARET_SVG}</button>`
+            : '<span class="caret-spacer" aria-hidden="true"></span>'
       }
-      ${note ? '<span class="node-glyph" aria-hidden="true"></span>' : `<span class="node-glyph${file ? " is-files" : ""}">${file ? FILE_SVG : FOLDER_SVG}</span>`}
+      ${
+        note
+          ? '<span class="node-glyph" aria-hidden="true"></span>'
+          : `<span class="node-glyph${file ? " is-files" : ""}${group ? " is-group" : ""}">${file ? FILE_SVG : group ? GROUP_SVG : FOLDER_SVG}</span>`
+      }
       <span class="node-text">
         <span class="node-line">
           <span class="node-name"></span>
           ${extension ? '<span class="node-ext"></span>' : ""}
-          ${note ? "" : riskBadge(node)}
+          ${note || group ? "" : riskBadge(node)}
         </span>
         ${matchPath ? '<span class="node-path"></span>' : ""}
       </span>
-      ${
-        hasFiles
-          ? `<button class="files-toggle${filesOpen ? " is-open" : ""}" type="button" title="${filesOpen ? "Hide" : "Show"} the ${fmtCount(
-              node.directCount,
-            )} files in this folder" aria-label="${filesOpen ? "Hide" : "Show"} files in this folder">${filesOpen ? "–" : "+"}</button>`
-          : ""
-      }
     </span>
     <span class="row-pct">${matchPath || note ? "" : '<span class="mini-bar"><span></span></span><span class="pct-text"></span>'}</span>
     <span class="row-size"></span>`;
@@ -1117,9 +1132,9 @@ $("#rows").addEventListener("click", (event) => {
   const row = event.target.closest(".row");
   if (!row || !row.dataset.id) return;
 
-  if (event.target.closest(".files-toggle")) {
-    const node = rowData.get(row)?.node;
-    if (node) toggleFiles(node);
+  const item = rowData.get(row);
+  if (item?.node.isGroup) {
+    toggleGroup(Number(item.node.parentId));
     return;
   }
 
@@ -1134,7 +1149,6 @@ $("#rows").addEventListener("click", (event) => {
     return;
   }
 
-  const item = rowData.get(row);
   if (item) {
     copyPath(itemPath(item));
     return;
@@ -1147,7 +1161,7 @@ $("#rows").addEventListener("click", (event) => {
 $("#rows").addEventListener("contextmenu", (event) => {
   const row = event.target.closest(".row");
   const item = row ? rowData.get(row) : null;
-  if (!item || item.node.isNote) return;
+  if (!item || item.node.isNote || item.node.isGroup) return;
   event.preventDefault();
   openMenu(event, item);
 });

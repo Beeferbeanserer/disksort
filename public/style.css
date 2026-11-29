@@ -1543,3 +1543,15 @@ button.danger:disabled {
   opacity: 0.65;
   cursor: default;
 }
+
+.row.is-group .node-name {
+  color: var(--muted);
+}
+
+.node-glyph.is-group {
+  color: var(--accent-2);
+}
+
+.row.is-group .files-toggle {
+  margin-left: 0;
+}

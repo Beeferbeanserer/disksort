@@ -1,7 +1,7 @@
 {
   "name": "disksort",
   "private": true,
-  "version": "1.0.10",
+  "version": "1.0.11",
   "type": "module",
   "scripts": {
     "start": "bun scripts/build.ts && dist/DiskSort.exe",
