@@ -51,7 +51,7 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.12"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.13"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
         private const int ChildLimit = 5000;
@@ -421,6 +421,10 @@ namespace DiskSort
                     {
                         HandleFind(stream, path);
                     }
+                    else if (path.StartsWith("/api/open", StringComparison.Ordinal))
+                    {
+                        HandleOpen(stream, path);
+                    }
                     else if (path.StartsWith("/api/", StringComparison.Ordinal))
                     {
                         WriteJson(stream, "404 Not Found", "{\"error\":\"Not found\"}");
@@ -469,6 +473,7 @@ namespace DiskSort
                 if (!path.StartsWith("/api/scan", StringComparison.Ordinal)
                     && !path.StartsWith("/api/tree", StringComparison.Ordinal)
                     && !path.StartsWith("/api/find", StringComparison.Ordinal)
+                    && !path.StartsWith("/api/open", StringComparison.Ordinal)
                     && !path.StartsWith("/api/delete", StringComparison.Ordinal))
                 {
                     path = path.Substring(0, query);
@@ -650,13 +655,62 @@ namespace DiskSort
         private static extern IntPtr FindFirstFileW(string pattern, out Win32FindData data);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileExW(string pattern, int infoLevel, out Win32FindData data, int searchOp, IntPtr searchFilter, int extraFlags);
+
+        /// <summary>
+        /// Basic-info enumeration with large reads: fewer round trips per folder than FindFirstFileW.
+        /// Falls back when the volume/server does not support it.
+        /// </summary>
+        private static IntPtr OpenFind(string pattern, out Win32FindData data)
+        {
+            IntPtr handle = FindFirstFileExW(pattern, 1 /* FindExInfoBasic */, out data, 0 /* FindExSearchNameMatch */, IntPtr.Zero, 2 /* FIND_FIRST_EX_LARGE_FETCH */);
+            if (handle == InvalidHandle || handle == IntPtr.Zero)
+            {
+                handle = FindFirstFileW(pattern, out data);
+            }
+            return handle;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern bool FindNextFileW(IntPtr handle, out Win32FindData data);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool FindClose(IntPtr handle);
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct ShellFileOp
+        {
+            public IntPtr hwnd;
+            public uint wFunc;
+            [MarshalAs(UnmanagedType.LPWStr)] public string pFrom;
+            [MarshalAs(UnmanagedType.LPWStr)] public string pTo;
+            public ushort fFlags;
+            [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpszProgressTitle;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern int SHFileOperation(ref ShellFileOp operation);
+
+        private const uint FoDelete = 3;
+        private const ushort FofSilent = 0x0004;
+        private const ushort FofNoConfirmation = 0x0010;
+        private const ushort FofAllowUndo = 0x0040;
+        private const ushort FofNoConfirmMkDir = 0x0200;
+        private const ushort FofNoErrorUi = 0x0400;
+
+        private struct FileHit
+        {
+            public string Name;
+            public long Size;
+            public int Parent;
+        }
+
         private sealed class ScanSession
         {
+            private const int IndexLimit = 4000000;
+
             private readonly DriveInfoRec _drive;
             private readonly Stopwatch _clock = Stopwatch.StartNew();
             private readonly object _gate = new object();
@@ -666,6 +720,11 @@ namespace DiskSort
             private readonly List<FileRec> _heap = new List<FileRec>(TopN + 1);
             private readonly List<DirEntry> _nodes = new List<DirEntry>(4096);
             private readonly object _treeGate = new object();
+            private readonly List<FileHit> _index = new List<FileHit>();
+            private readonly object _indexGate = new object();
+
+            /// <summary>Every scanned file (name, size, folder) so search does not need a second walk.</summary>
+            public FileHit[] Index;
 
             public int RootId;
             public string RootPath;
@@ -714,6 +773,12 @@ namespace DiskSort
                     for (int i = 0; i < workers.Length; i++) workers[i].Join();
 
                     Rollup();
+                    lock (_indexGate)
+                    {
+                        Index = _index.ToArray();
+                        _index.Clear();
+                        _index.TrimExcess();
+                    }
                     lock (SessionGate)
                     {
                         _lastTree = this;
@@ -734,6 +799,8 @@ namespace DiskSort
                 }
                 finally
                 {
+                    // Each scan allocates a fresh file index; hand the old one back instead of holding the heap.
+                    GC.Collect();
                     Finished = true;
                 }
             }
@@ -969,7 +1036,7 @@ namespace DiskSort
 
                 string pattern = dir.EndsWith("\\", StringComparison.Ordinal) ? dir + "*" : dir + "\\*";
                 Win32FindData data;
-                IntPtr handle = FindFirstFileW(pattern, out data);
+                IntPtr handle = OpenFind(pattern, out data);
                 if (handle == InvalidHandle || handle == IntPtr.Zero)
                 {
                     Interlocked.Increment(ref _errors);
@@ -980,6 +1047,7 @@ namespace DiskSort
                 bool prefixed = dir.EndsWith("\\", StringComparison.Ordinal);
                 long directSize = 0;
                 int directFiles = 0;
+                var hits = new List<FileHit>(16);
 
                 try
                 {
@@ -1009,6 +1077,7 @@ namespace DiskSort
                             Interlocked.Add(ref _bytes, size);
                             directSize += size;
                             directFiles++;
+                            hits.Add(new FileHit { Name = name, Size = size, Parent = item.Id });
                             Offer(new FileRec
                             {
                                 Name = name,
@@ -1033,6 +1102,13 @@ namespace DiskSort
                         entry.DirectFiles += directFiles;
                         entry.Size += directSize;
                         _nodes[item.Id] = entry;
+                    }
+                    if (hits.Count > 0 && !Cancelled)
+                    {
+                        lock (_indexGate)
+                        {
+                            if (_index.Count + hits.Count <= IndexLimit) _index.AddRange(hits);
+                        }
                     }
                 }
             }
@@ -1371,7 +1447,7 @@ namespace DiskSort
 
             string pattern = dirPath.EndsWith("\\", StringComparison.Ordinal) ? dirPath + "*" : dirPath + "\\*";
             Win32FindData data;
-            IntPtr handle = FindFirstFileW(pattern, out data);
+            IntPtr handle = OpenFind(pattern, out data);
             if (handle != InvalidHandle && handle != IntPtr.Zero)
             {
                 try
@@ -1426,6 +1502,7 @@ namespace DiskSort
             }
 
             string kind = QueryValue(path, "kind");
+            bool recycle = QueryValue(path, "recycle") == "1";
             if (kind == "folder")
             {
                 int id;
@@ -1449,7 +1526,15 @@ namespace DiskSort
 
                 try
                 {
-                    Directory.Delete(folder, true);
+                    if (recycle)
+                    {
+                        string problem = ShellDelete(folder);
+                        if (problem != null) throw new IOException(problem);
+                    }
+                    else
+                    {
+                        Directory.Delete(folder, true);
+                    }
                 }
                 catch (Exception error)
                 {
@@ -1492,8 +1577,16 @@ namespace DiskSort
                 long size = info.Length;
                 try
                 {
-                    File.SetAttributes(file, FileAttributes.Normal);
-                    File.Delete(file);
+                    if (recycle)
+                    {
+                        string problem = ShellDelete(file);
+                        if (problem != null) throw new IOException(problem);
+                    }
+                    else
+                    {
+                        File.SetAttributes(file, FileAttributes.Normal);
+                        File.Delete(file);
+                    }
                 }
                 catch (Exception error)
                 {
@@ -1509,13 +1602,122 @@ namespace DiskSort
             WriteJson(stream, "400 Bad Request", "{\"error\":\"Nothing to delete\"}");
         }
 
+        /* ------------------------------------------------------------------ open -- */
+
+        private static void HandleOpen(NetworkStream stream, string path)
+        {
+            ScanSession session = _lastTree;
+            if (session == null)
+            {
+                WriteJson(stream, "409 Conflict", "{\"error\":\"Scan a drive first\"}");
+                return;
+            }
+
+            string target;
+            bool isFile;
+            if (!ResolveTarget(session, path, QueryValue(path, "kind"), out target, out isFile))
+            {
+                WriteJson(stream, "404 Not Found", "{\"error\":\"That item is gone. Scan again.\"}");
+                return;
+            }
+
+            try
+            {
+                if (isFile) Process.Start("explorer.exe", "/select,\"" + target + "\"");
+                else Process.Start("explorer.exe", "\"" + target + "\"");
+            }
+            catch (Exception error)
+            {
+                WriteJson(stream, "500 Internal Server Error", "{\"error\":\"" + Esc(error.Message) + "\"}");
+                return;
+            }
+
+            WriteJson(stream, "200 OK", "{\"opened\":true}");
+        }
+
+        private static bool ResolveTarget(ScanSession session, string path, string kind, out string target, out bool isFile)
+        {
+            target = null;
+            isFile = false;
+
+            if (kind == "folder")
+            {
+                int id;
+                if (!int.TryParse(QueryValue(path, "id"), out id) || !session.TryGetPath(id, out target)) return false;
+                return Directory.Exists(target);
+            }
+
+            if (kind == "file")
+            {
+                int parent;
+                string name = QueryValue(path, "name");
+                if (!int.TryParse(QueryValue(path, "parent"), out parent) || string.IsNullOrEmpty(name)) return false;
+                if (name.IndexOf('\\') >= 0 || name.IndexOf('/') >= 0 || name == "." || name == "..") return false;
+                string folder;
+                if (!session.TryGetPath(parent, out folder)) return false;
+                target = Path.Combine(folder, name);
+                isFile = File.Exists(target);
+                return isFile;
+            }
+
+            if (kind == "path")
+            {
+                target = QueryValue(path, "path");
+                if (string.IsNullOrEmpty(target)) return false;
+                isFile = File.Exists(target);
+                return isFile || Directory.Exists(target);
+            }
+
+            return false;
+        }
+
+        /* ---------------------------------------------------------------- search -- */
+
+        /// <summary>Extension groups, in the order the file-type card lists them. First item is the slug.</summary>
+        private static readonly string[][] TypeGroups =
+        {
+            new[] { "videos", "mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "mpg", "mpeg", "bik", "usm" },
+            new[] { "images", "png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "psd", "dds", "ico" },
+            new[] { "compressed", "zip", "rar", "7z", "tar", "gz", "iso", "cab", "pak", "ucas", "utoc", "vpk", "bsa" },
+            new[] { "audio", "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "bnk" },
+            new[] { "apps", "exe", "dll", "sys", "msi", "appx", "node", "so", "lib" },
+            new[] { "documents", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "epub" },
+            new[] { "code", "js", "ts", "json", "py", "cs", "cpp", "h", "java", "xml", "yml", "db", "sqlite", "dat", "bin", "log" },
+        };
+
+        private static string ExtensionOf(string name)
+        {
+            int dot = name.LastIndexOf('.');
+            if (dot < 0 || dot == name.Length - 1) return string.Empty;
+            var buffer = new StringBuilder(name.Length - dot);
+            for (int i = dot + 1; i < name.Length; i++) buffer.Append(char.ToLowerInvariant(name[i]));
+            return buffer.ToString();
+        }
+
+        private static string CategoryOf(string name)
+        {
+            string extension = ExtensionOf(name);
+            if (extension.Length > 0)
+            {
+                for (int g = 0; g < TypeGroups.Length; g++)
+                {
+                    string[] group = TypeGroups[g];
+                    for (int i = 1; i < group.Length; i++)
+                    {
+                        if (group[i] == extension) return group[0];
+                    }
+                }
+            }
+            return "other";
+        }
+
         private static void HandleFind(NetworkStream stream, string path)
         {
             ScanSession session = _lastTree;
             string query = QueryValue(path, "q").Trim();
             if (session == null || query.Length == 0)
             {
-                WriteJson(stream, "200 OK", "{\"matches\":[]}");
+                WriteJson(stream, "200 OK", "{\"matches\":[],\"count\":0,\"total\":0}");
                 return;
             }
 
@@ -1530,32 +1732,238 @@ namespace DiskSort
 
         private static string FindJson(ScanSession session, string query, int limit)
         {
+            string text;
+            List<string> extensions;
+            string category;
+            long minSize;
+            long maxSize;
+            ParseSearchQuery(query, out text, out extensions, out category, out minSize, out maxSize);
+
+            var folderHits = new List<int>();
+            var fileHits = new List<int>();
+            long total = 0;
+            int count = 0;
+
+            bool folderSearch = text.Length > 0 && extensions.Count == 0 && category == null && minSize < 0 && maxSize < 0;
             List<DirEntry> nodes = session.Nodes;
-            var hits = new List<int>();
-            for (int i = 0; i < nodes.Count; i++)
+            if (folderSearch)
             {
-                if (nodes[i].Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) hits.Add(i);
+                for (int i = 0; i < nodes.Count; i++)
+                {
+                    if (nodes[i].Name.IndexOf(text, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                    folderHits.Add(i);
+                    total += nodes[i].Size;
+                    count++;
+                }
+                folderHits.Sort((a, b) => nodes[b].Size.CompareTo(nodes[a].Size));
             }
 
-            hits.Sort((a, b) => nodes[b].Size.CompareTo(nodes[a].Size));
-            if (hits.Count > limit) hits.RemoveRange(limit, hits.Count - limit);
+            FileHit[] index = session.Index;
+            if (index != null)
+            {
+                for (int i = 0; i < index.Length; i++)
+                {
+                    FileHit hit = index[i];
+                    if (minSize >= 0 && hit.Size < minSize) continue;
+                    if (maxSize >= 0 && hit.Size > maxSize) continue;
+                    if (category != null && CategoryOf(hit.Name) != category) continue;
+                    if (extensions.Count > 0 && !HasExtension(hit.Name, extensions)) continue;
+                    if (text.Length > 0 && hit.Name.IndexOf(text, StringComparison.OrdinalIgnoreCase) < 0) continue;
 
-            var json = new StringBuilder(4096);
+                    fileHits.Add(i);
+                    total += hit.Size;
+                    count++;
+                }
+                fileHits.Sort((a, b) => index[b].Size.CompareTo(index[a].Size));
+            }
+
+            var json = new StringBuilder(8192);
             json.Append("{\"matches\":[");
-            for (int i = 0; i < hits.Count; i++)
+            int emitted = 0;
+            int f = 0;
+            int i2 = 0;
+            while (emitted < limit && (f < folderHits.Count || i2 < fileHits.Count))
             {
-                int id = hits[i];
-                DirEntry node = nodes[id];
-                if (i > 0) json.Append(',');
-                json.Append("{\"id\":").Append(id)
-                    .Append(",\"name\":\"").Append(Esc(node.Name))
-                    .Append("\",\"path\":\"").Append(Esc(PathOf(nodes, id)))
-                    .Append("\",\"size\":").Append(node.Size)
-                    .Append(",\"childCount\":").Append(node.ChildCount)
-                    .Append('}');
+                bool takeFolder = i2 >= fileHits.Count
+                    || (f < folderHits.Count && nodes[folderHits[f]].Size >= index[fileHits[i2]].Size);
+
+                if (emitted > 0) json.Append(',');
+                if (takeFolder)
+                {
+                    int id = folderHits[f++];
+                    DirEntry node = nodes[id];
+                    json.Append("{\"id\":").Append(id)
+                        .Append(",\"isFile\":false,\"name\":\"").Append(Esc(node.Name))
+                        .Append("\",\"path\":\"").Append(Esc(PathOf(nodes, id)))
+                        .Append("\",\"size\":").Append(node.Size)
+                        .Append(",\"childCount\":").Append(node.ChildCount)
+                        .Append('}');
+                }
+                else
+                {
+                    int idx = fileHits[i2++];
+                    FileHit hit = index[idx];
+                    json.Append("{\"id\":-1,\"isFile\":true,\"name\":\"").Append(Esc(hit.Name))
+                        .Append("\",\"path\":\"").Append(Esc(JoinPath(session.PathOf(hit.Parent), hit.Name)))
+                        .Append("\",\"size\":").Append(hit.Size)
+                        .Append(",\"parentId\":").Append(hit.Parent)
+                        .Append(",\"childCount\":0")
+                        .Append('}');
+                }
+                emitted++;
             }
-            json.Append("]}");
+
+            json.Append("],\"count\":").Append(count)
+                .Append(",\"total\":").Append(total)
+                .Append('}');
             return json.ToString();
+        }
+
+        private static string JoinPath(string folder, string name)
+        {
+            if (string.IsNullOrEmpty(folder)) return name;
+            return folder.EndsWith("\\", StringComparison.Ordinal) ? folder + name : folder + "\\" + name;
+        }
+
+        private static bool HasExtension(string name, List<string> extensions)
+        {
+            string extension = ExtensionOf(name);
+            if (extension.Length == 0) return false;
+            for (int i = 0; i < extensions.Count; i++)
+            {
+                if (string.Equals(extensions[i], extension, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
+        }
+
+        private static void ParseSearchQuery(string query, out string text, out List<string> extensions, out string category, out long minSize, out long maxSize)
+        {
+            extensions = new List<string>();
+            category = null;
+            minSize = -1;
+            maxSize = -1;
+            var words = new StringBuilder();
+
+            string[] tokens = query.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int t = 0; t < tokens.Length; t++)
+            {
+                string token = tokens[t].Trim().Trim('"');
+                string lower = token.ToLowerInvariant();
+
+                if (lower.StartsWith("type:", StringComparison.Ordinal))
+                {
+                    category = lower.Substring(5);
+                    if (category == "all") category = null;
+                    else if (!IsKnownCategory(category)) category = "other";
+                    continue;
+                }
+                if (lower.StartsWith("ext:", StringComparison.Ordinal))
+                {
+                    AddExtensions(extensions, lower.Substring(4));
+                    continue;
+                }
+                if (lower.StartsWith("size:", StringComparison.Ordinal))
+                {
+                    ParseSize(lower.Substring(5), ref minSize, ref maxSize);
+                    continue;
+                }
+                if (lower.StartsWith("*.", StringComparison.Ordinal))
+                {
+                    AddExtensions(extensions, lower.Substring(2));
+                    continue;
+                }
+                if (lower.Length > 1 && lower[0] == '.' && lower.IndexOf('.', 1) < 0)
+                {
+                    AddExtensions(extensions, lower.Substring(1));
+                    continue;
+                }
+
+                if (words.Length > 0) words.Append(' ');
+                words.Append(token);
+            }
+
+            text = words.ToString();
+        }
+
+        private static bool IsKnownCategory(string slug)
+        {
+            for (int g = 0; g < TypeGroups.Length; g++)
+            {
+                if (TypeGroups[g][0] == slug) return true;
+            }
+            return slug == "other";
+        }
+
+        private static void AddExtensions(List<string> extensions, string list)
+        {
+            string[] parts = list.Split(',', ';', '|');
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i].Trim().TrimStart('*').TrimStart('.');
+                if (part.Length == 0 || part.IndexOf(' ') >= 0) continue;
+                if (!extensions.Contains(part)) extensions.Add(part);
+            }
+        }
+
+        private static void ParseSize(string spec, ref long minSize, ref long maxSize)
+        {
+            if (spec.Length == 0) return;
+
+            char op = spec[0];
+            if (op == '>' || op == '<' || op == '=') spec = spec.Substring(1);
+            else op = '>';
+
+            int digits = 0;
+            while (digits < spec.Length && (char.IsDigit(spec[digits]) || spec[digits] == '.')) digits++;
+            double value;
+            if (!double.TryParse(spec.Substring(0, digits), NumberStyles.Float, CultureInfo.InvariantCulture, out value)) return;
+
+            string unit = spec.Substring(digits).Trim().ToLowerInvariant();
+            double scale = 1;
+            if (unit.StartsWith("k", StringComparison.Ordinal)) scale = 1024;
+            else if (unit.StartsWith("m", StringComparison.Ordinal)) scale = 1024d * 1024d;
+            else if (unit.StartsWith("g", StringComparison.Ordinal)) scale = 1024d * 1024d * 1024d;
+            else if (unit.StartsWith("t", StringComparison.Ordinal)) scale = 1024d * 1024d * 1024d * 1024d;
+
+            long bytes = (long)(value * scale);
+            if (op == '>') { minSize = bytes; maxSize = -1; }
+            else if (op == '<') { maxSize = bytes; minSize = -1; }
+            else { minSize = bytes; maxSize = bytes; }
+        }
+
+        /* --------------------------------------------------------------- recycle -- */
+
+        /// <summary>Moves a file or folder to the Recycle Bin. Returns null on success, else the reason.</summary>
+        private static string ShellDelete(string fullPath)
+        {
+            string problem = null;
+            var worker = new Thread(() =>
+            {
+                try
+                {
+                    var operation = new ShellFileOp
+                    {
+                        wFunc = FoDelete,
+                        pFrom = fullPath + "\0\0",
+                        fFlags = (ushort)(FofAllowUndo | FofNoConfirmation | FofSilent | FofNoErrorUi | FofNoConfirmMkDir),
+                    };
+
+                    int code = SHFileOperation(ref operation);
+                    if (code != 0) throw new IOException("The Recycle Bin refused it (code " + code + ").");
+                    if (operation.fAnyOperationsAborted) throw new IOException("Windows cancelled the delete.");
+                    if (File.Exists(fullPath) || Directory.Exists(fullPath)) throw new IOException("Windows could not move it to the Recycle Bin.");
+                }
+                catch (Exception error)
+                {
+                    problem = error.Message;
+                }
+            });
+
+            worker.SetApartmentState(ApartmentState.STA);
+            worker.IsBackground = true;
+            worker.Start();
+            worker.Join();
+            return problem;
         }
 
         private static string PathOf(List<DirEntry> nodes, int id)

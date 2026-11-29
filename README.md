@@ -14,14 +14,31 @@ file, no installer, no admin rights, no runtime to download (it uses the .NET Fr
 ships with Windows). The window opens automatically; the scan is read-only, so nothing on your
 disk is changed.
 
-## Deleting
+## Finding things
 
-Right-click any folder or file for **Delete**. Before it removes anything the app warns you when the
+The search box covers files as well as folders:
+
+- plain text — `marvel` matches file and folder names
+- `*.pak`, `.iso` or `ext:pak,ucas` — by extension
+- `type:videos` — a whole file-type group (videos, images, compressed, audio, apps, documents, code)
+- `size:>1GB`, `size:<50MB` — by size
+
+They combine, so `type:compressed *.pak size:>5GB` narrows down to the big game archives. The biggest
+matches come first with their full path under the name, and the count and total size sit above them.
+Clicking a row in **Top File Types** runs the matching `type:` search for you.
+
+![Searching the compressed files](docs/ui-types.png)
+
+## Opening and deleting
+
+Right-click any folder or file for **Open in Explorer** — a file opens in Explorer already selected —
+**Copy path**, and **Delete**. Delete sends it to the Recycle Bin unless you turn that off in
+Settings → *Delete to the Recycle Bin*; either way you have to empty the Bin to get the space back.
+Before it removes anything the app warns you when the
 item looks important: Windows system folders and files (`Windows`, `Program Files`, `pagefile.sys`, …)
 get a red warning, and game data (`.pak`, `.pkg`, `.ucas`, `.utoc`, `.vpk`, … or anything inside a
 Steam/Epic/Riot/Xbox library) gets an amber one. The warning appears in the right-click menu, next to
-the Delete button, and again in the confirmation — the file list itself stays clean. Deletes are
-permanent — they skip the Recycle Bin.
+the Delete button, and again in the confirmation — the file list itself stays clean.
 
 ![Right-clicking a game file](docs/ui-delete.png)
 
@@ -34,9 +51,12 @@ it matches the SHA-256 published in `update.json`.
 
 ## Why it is quick
 
-A scan asks Windows for each folder's entries with `FindFirstFileW`, which returns every name
-*and* size in one pass. The usual approach reads a directory and then `stat()`s every file —
-1.5 million extra calls on a typical C: drive. And because the HTTP server is plain sockets, the
+A scan asks Windows for each folder's entries with `FindFirstFileEx` (basic info, large fetch),
+which returns every name *and* size in one pass and in far fewer round trips than one entry at a
+time; 24 threads walk different parts of the drive at once. A C: with 1.5 million files scans in
+about 6.5 seconds here — the same scan took 8–11 seconds before the large-fetch change. Names are
+kept in a compact in-memory index while scanning, so searching the whole drive for `*.pak` answers
+in about 0.2 seconds without reading the disk again. Because the HTTP server is plain sockets, the
 scan streams progress to the page as it goes.
 
 ## Development

@@ -19,6 +19,7 @@ const state = {
   expanded: new Set(),
   openGroups: new Set(),
   searchResults: null,
+  searchSummary: null,
   searching: false,
   searchTimer: null,
 };
@@ -99,17 +100,18 @@ function toast(message) {
 
 const TYPE_GROUPS = [
   {
+    slug: "videos",
     label: "Videos",
     color: "#3b82f6",
     exts: ["mp4", "mkv", "avi", "mov", "wmv", "webm", "m4v", "mpg", "mpeg", "bik", "usm"],
   },
-  { label: "Images", color: "#22d3ee", exts: ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "psd", "dds", "ico"] },
-  { label: "Compressed", color: "#a78bfa", exts: ["zip", "rar", "7z", "tar", "gz", "iso", "cab", "pak", "ucas", "utoc", "vpk", "bsa"] },
-  { label: "Audio", color: "#f472b6", exts: ["mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "bnk"] },
-  { label: "Apps", color: "#fb7185", exts: ["exe", "dll", "sys", "msi", "appx", "node", "so", "lib"] },
-  { label: "Documents", color: "#f59e0b", exts: ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "epub"] },
-  { label: "Code & data", color: "#34d399", exts: ["js", "ts", "json", "py", "cs", "cpp", "h", "java", "xml", "yml", "db", "sqlite", "dat", "bin", "log"] },
-  { label: "Other", color: "#94a3b8", exts: [] },
+  { slug: "images", label: "Images", color: "#22d3ee", exts: ["png", "jpg", "jpeg", "gif", "bmp", "webp", "tif", "tiff", "psd", "dds", "ico"] },
+  { slug: "compressed", label: "Compressed", color: "#a78bfa", exts: ["zip", "rar", "7z", "tar", "gz", "iso", "cab", "pak", "ucas", "utoc", "vpk", "bsa"] },
+  { slug: "audio", label: "Audio", color: "#f472b6", exts: ["mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "bnk"] },
+  { slug: "apps", label: "Apps", color: "#fb7185", exts: ["exe", "dll", "sys", "msi", "appx", "node", "so", "lib"] },
+  { slug: "documents", label: "Documents", color: "#f59e0b", exts: ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "md", "csv", "epub"] },
+  { slug: "code", label: "Code & data", color: "#34d399", exts: ["js", "ts", "json", "py", "cs", "cpp", "h", "java", "xml", "yml", "db", "sqlite", "dat", "bin", "log"] },
+  { slug: "other", label: "Other", color: "#94a3b8", exts: [] },
 ];
 
 function typeOf(name) {
@@ -154,9 +156,19 @@ function renderTypes(files) {
       <span class="type-size">${fmtBytes(row.size)}</span>
       <span class="type-pct">${grand ? ((row.size / grand) * 100).toFixed(1) : "0.0"}%</span>`;
     item.querySelector(".type-name").textContent = row.label;
+    item.title = `Show the biggest ${row.label.toLowerCase()} files`;
+    item.addEventListener("click", () => showType(row.slug));
     fragment.appendChild(item);
   }
   host.appendChild(fragment);
+}
+
+function showType(slug) {
+  const input = $("#search");
+  input.value = `type:${slug}`;
+  state.query = input.value;
+  runSearch(state.query);
+  input.focus();
 }
 
 /* ------------------------------------------------------------------ drive -- */
@@ -439,7 +451,8 @@ async function finishScan(result) {
   notes.push(`Read-only scan finished at ${new Date(result.finishedAt).toLocaleTimeString()}.`);
   if (result.errors) notes.push(`${fmtCount(result.errors)} folders were unreadable.`);
   if (result.symlinks) notes.push(`${fmtCount(result.symlinks)} symbolic links skipped.`);
-  notes.push("Arrow opens a folder's subfolders, the + on a [N Files in …] row lists them, click a name to copy its path, right-click to delete.");
+  notes.push("Arrow opens a folder's subfolders, the + on a [N Files in …] row lists them, click a name to copy its path, right-click for Explorer or delete.");
+  notes.push("Search covers files too: try *.pak, type:videos or size:>1GB.");
   $("#footnote").textContent = notes.join(" ");
 
   paintDrive();
@@ -615,6 +628,7 @@ async function runSearch(query) {
   const token = ++searchToken;
   if (!query) {
     state.searchResults = null;
+    state.searchSummary = null;
     state.searching = false;
     renderRows();
     return;
@@ -628,9 +642,11 @@ async function runSearch(query) {
     const data = await response.json();
     if (token !== searchToken) return;
     state.searchResults = Array.isArray(data.matches) ? data.matches : [];
+    state.searchSummary = { count: Number(data.count) || 0, total: Number(data.total) || 0 };
   } catch (error) {
     if (token !== searchToken) return;
     state.searchResults = [];
+    state.searchSummary = null;
     toast(error.message);
   }
 
@@ -739,16 +755,29 @@ function renderRows() {
   const query = state.query.trim();
   if (query) {
     if (state.searching) {
-      host.innerHTML = '<p class="hint pad">Searching folders…</p>';
+      host.innerHTML = '<p class="hint pad">Searching…</p>';
       return;
     }
     const matches = state.searchResults || [];
     if (!matches.length) {
-      host.innerHTML = '<p class="hint pad">No folder names match that search.</p>';
+      host.innerHTML = '<p class="hint pad">Nothing matches that search.</p>';
       return;
     }
     const fragment = document.createDocumentFragment();
-    for (const match of matches) fragment.appendChild(makeRow(match, 0, 0, match.path));
+    const summary = state.searchSummary;
+    if (summary && summary.count > 0) {
+      const line = document.createElement("p");
+      line.className = "search-summary";
+      const noun = summary.count === 1 ? "match" : "matches";
+      const rest = summary.count > matches.length ? ` · showing the ${matches.length} biggest` : "";
+      line.textContent = `${fmtCount(summary.count)} ${noun} · ${fmtBytes(summary.total)}${rest}`;
+      fragment.appendChild(line);
+    }
+    for (const match of matches) {
+      const row = makeRow(match, 0, 0, match.path);
+      rowData.set(row, { node: match, parentSize: 0, matchPath: match.path });
+      fragment.appendChild(row);
+    }
     host.appendChild(fragment);
     return;
   }
@@ -773,6 +802,7 @@ function renderRows() {
 
 function itemPath(item) {
   const node = item.node;
+  if (node.path) return node.path;
   if (!node.isFile) return nodePath(node);
   const parent = state.byId.get(node.parentId);
   const base = parent ? nodePath(parent) : "";
@@ -820,6 +850,46 @@ darkMedia.addEventListener("change", () => {
 for (const button of document.querySelectorAll("[data-theme-option]")) {
   button.addEventListener("click", () => setTheme(button.dataset.themeOption));
 }
+
+/* ---------------------------------------------------------------- recycle -- */
+
+const RECYCLE_KEY = "disksort.recycle";
+
+function recycleEnabled() {
+  try {
+    const stored = localStorage.getItem(RECYCLE_KEY);
+    return stored === null ? true : stored === "1";
+  } catch {
+    return true;
+  }
+}
+
+function applyRecycleText() {
+  const enabled = recycleEnabled();
+  const toggle = $("#recycleToggle");
+  if (toggle) toggle.checked = enabled;
+
+  const note = $("#deleteNote");
+  if (note) {
+    note.textContent = enabled
+      ? "It moves to the Recycle Bin — empty the Bin to actually free the space."
+      : "This deletes it from disk straight away — it does not go to the Recycle Bin.";
+  }
+
+  const confirm = $("#confirmDelete");
+  if (confirm && !confirm.disabled) confirm.textContent = enabled ? "Move to Bin" : "Delete";
+}
+
+$("#recycleToggle").addEventListener("change", (event) => {
+  try {
+    localStorage.setItem(RECYCLE_KEY, event.target.checked ? "1" : "0");
+  } catch {
+    // Best effort: the choice still applies for this session.
+  }
+  applyRecycleText();
+});
+
+applyRecycleText();
 
 /* --------------------------------------------------------------- settings -- */
 
@@ -942,6 +1012,7 @@ function openMenu(event, item) {
   $("#menuWarnText").textContent = node.why || "";
 
   $("#menuDeleteLabel").textContent = node.isFile ? "Delete file" : "Delete folder";
+  $("#menuOpenLabel").textContent = node.isFile ? "Show in Explorer" : "Open in Explorer";
   const badge = $("#menuDeleteRisk");
   badge.hidden = !node.risk;
   badge.dataset.risk = node.risk || "";
@@ -984,7 +1055,7 @@ function openDelete(item) {
   }
 
   $("#confirmDelete").disabled = false;
-  $("#confirmDelete").textContent = "Delete";
+  applyRecycleText();
   $("#deleteModal").hidden = false;
   $("#confirmDelete").focus();
 }
@@ -992,6 +1063,14 @@ function openDelete(item) {
 function afterDelete(item, freed) {
   const node = item.node;
   const parentId = node.parentId;
+
+  if (state.searchResults) {
+    state.searchResults = state.searchResults.filter((entry) => entry !== node);
+    if (state.searchSummary) {
+      state.searchSummary.count = Math.max(0, state.searchSummary.count - 1);
+      state.searchSummary.total = Math.max(0, state.searchSummary.total - freed);
+    }
+  }
 
   if (node.isFile) {
     const parent = state.byId.get(parentId);
@@ -1031,6 +1110,27 @@ $("#menuCopy").addEventListener("click", () => {
   closeMenu();
 });
 
+$("#menuOpen").addEventListener("click", async () => {
+  const item = menuTarget;
+  closeMenu();
+  if (!item) return;
+
+  const node = item.node;
+  const query = node.isFile
+    ? `kind=file&parent=${encodeURIComponent(node.parentId)}&name=${encodeURIComponent(node.name)}`
+    : `kind=folder&id=${encodeURIComponent(node.id)}`;
+
+  try {
+    const response = await fetch(`/api/open?${query}`, { cache: "no-store" });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || "Explorer would not open that");
+    }
+  } catch (error) {
+    toast(error.message);
+  }
+});
+
 $("#menuDelete").addEventListener("click", () => {
   const item = menuTarget;
   closeMenu();
@@ -1049,9 +1149,11 @@ $("#confirmDelete").addEventListener("click", async () => {
   button.disabled = true;
   button.textContent = "Deleting…";
 
-  const query = node.isFile
+  const recycle = recycleEnabled();
+  const target = node.isFile
     ? `kind=file&parent=${encodeURIComponent(node.parentId)}&name=${encodeURIComponent(node.name)}`
     : `kind=folder&id=${encodeURIComponent(node.id)}`;
+  const query = `${target}&recycle=${recycle ? "1" : "0"}`;
 
   try {
     const response = await fetch(`/api/delete?${query}`, { method: "POST", cache: "no-store" });
@@ -1061,10 +1163,14 @@ $("#confirmDelete").addEventListener("click", async () => {
     const freed = Number(data.freed) || 0;
     closeDelete();
     afterDelete(item, freed);
-    toast(`Deleted ${node.name} · ${fmtBytes(freed)} freed`);
+    toast(
+      recycle
+        ? `Moved ${node.name} to the Recycle Bin · ${fmtBytes(freed)} (empty the Bin to free it)`
+        : `Deleted ${node.name} · ${fmtBytes(freed)} freed`,
+    );
   } catch (error) {
     button.disabled = false;
-    button.textContent = "Delete";
+    applyRecycleText();
     toast(error.message);
   }
 });

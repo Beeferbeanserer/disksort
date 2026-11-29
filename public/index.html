@@ -152,7 +152,12 @@
                     <circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.8" />
                     <path d="M16 16l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
                   </svg>
-                  <input id="search" type="search" placeholder="Search folders" aria-label="Search folders" />
+                  <input
+                    id="search"
+                    type="search"
+                    placeholder="Search files &amp; folders — try *.pak or size:&gt;1GB"
+                    aria-label="Search files and folders"
+                  />
                 </div>
                 <select id="sort" aria-label="Sort order">
                   <option value="desc">Largest first</option>
@@ -227,6 +232,7 @@
 
             <div class="card types-card">
               <h2>Top File Types</h2>
+              <p class="card-sub">Click one to see its biggest files</p>
               <div id="typeList" class="type-list"></div>
             </div>
           </aside>
@@ -276,6 +282,19 @@
         <div class="setting">
           <div class="setting-row">
             <div class="setting-copy">
+              <span class="setting-title">Delete to the Recycle Bin</span>
+              <span class="setting-sub">Recoverable — the space returns once you empty it</span>
+            </div>
+            <label class="switch">
+              <input id="recycleToggle" type="checkbox" />
+              <span class="switch-track"><span class="switch-knob"></span></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="setting">
+          <div class="setting-row">
+            <div class="setting-copy">
               <span class="setting-title">Updates</span>
               <span class="setting-sub" id="updateStatus">Version …</span>
             </div>
@@ -297,6 +316,12 @@
         </svg>
         <span id="menuWarnText"></span>
       </div>
+      <button id="menuOpen" class="menu-item" type="button" role="menuitem">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M3 7.6A2.6 2.6 0 0 1 5.6 5h3.1l1.9 2.1h7.8A2.6 2.6 0 0 1 21 9.7v7.7A2.6 2.6 0 0 1 18.4 20H5.6A2.6 2.6 0 0 1 3 17.4V7.6Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+        </svg>
+        <span id="menuOpenLabel">Show in Explorer</span>
+      </button>
       <button id="menuCopy" class="menu-item" type="button" role="menuitem">Copy path</button>
       <button id="menuDelete" class="menu-item is-danger" type="button" role="menuitem">
         <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -326,7 +351,7 @@
             <span id="deleteWarningText"></span>
           </div>
         </div>
-        <p class="delete-note">This deletes it from disk straight away — it does not go to the Recycle Bin.</p>
+        <p class="delete-note" id="deleteNote">This deletes it from disk straight away — it does not go to the Recycle Bin.</p>
         <div class="delete-actions">
           <button id="cancelDelete" class="ghost" type="button">Cancel</button>
           <button id="confirmDelete" class="danger" type="button">Delete</button>
