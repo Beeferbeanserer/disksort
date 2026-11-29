@@ -29,17 +29,39 @@ namespace DiskSort
         public long Free;
     }
 
+    internal struct DirEntry
+    {
+        public string Name;
+        public int Parent;
+        public int FirstChild;
+        public int LastChild;
+        public int NextSibling;
+        public int ChildCount;
+        public long Size;
+        public long DirectSize;
+        public int DirectFiles;
+    }
+
+    internal struct PendingDir
+    {
+        public int Id;
+        public string Path;
+    }
+
     internal static class Program
     {
-        internal const string Version = "1.0.6"; // rewritten by scripts/release.ts
+        internal const string Version = "1.0.7"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
+        private const int ChildLimit = 5000;
         private const int WorkerCount = 24;
         private const string AppId = "disksort";
         private const string Repo = "Beeferbeanserer/disksort";
         private const string ReleasesUrl = "https://github.com/" + Repo + "/releases";
 
         private static readonly object LogGate = new object();
+        private static readonly object SessionGate = new object();
+        private static volatile ScanSession _lastTree;
 
         private static void Log(string message)
         {
@@ -365,6 +387,14 @@ namespace DiskSort
                     {
                         HandleScan(stream, path);
                     }
+                    else if (path.StartsWith("/api/tree", StringComparison.Ordinal))
+                    {
+                        HandleTree(stream, path);
+                    }
+                    else if (path.StartsWith("/api/find", StringComparison.Ordinal))
+                    {
+                        HandleFind(stream, path);
+                    }
                     else if (path.StartsWith("/api/", StringComparison.Ordinal))
                     {
                         WriteJson(stream, "404 Not Found", "{\"error\":\"Not found\"}");
@@ -409,8 +439,13 @@ namespace DiskSort
             int query = path.IndexOf('?');
             if (query >= 0)
             {
-                // Keep the query for /api/scan, which reads ?drive=.
-                if (!path.StartsWith("/api/scan", StringComparison.Ordinal)) path = path.Substring(0, query);
+                // Keep the query for the endpoints that read it.
+                if (!path.StartsWith("/api/scan", StringComparison.Ordinal)
+                    && !path.StartsWith("/api/tree", StringComparison.Ordinal)
+                    && !path.StartsWith("/api/find", StringComparison.Ordinal))
+                {
+                    path = path.Substring(0, query);
+                }
             }
             return true;
         }
@@ -599,9 +634,16 @@ namespace DiskSort
             private readonly Stopwatch _clock = Stopwatch.StartNew();
             private readonly object _gate = new object();
             private readonly object _heapGate = new object();
-            private readonly Queue<string> _queue = new Queue<string>();
+            private readonly Queue<PendingDir> _queue = new Queue<PendingDir>();
             private readonly HashSet<string> _seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             private readonly List<FileRec> _heap = new List<FileRec>(TopN + 1);
+            private readonly List<DirEntry> _nodes = new List<DirEntry>(4096);
+            private readonly object _treeGate = new object();
+
+            public int RootId;
+            public string RootPath;
+
+            public List<DirEntry> Nodes { get { return _nodes; } }
 
             private int _active;
             private long _files;
@@ -631,7 +673,9 @@ namespace DiskSort
                 try
                 {
                     string root = _drive.Id + "\\";
-                    Enqueue(root);
+                    RootPath = root;
+                    RootId = AddNode(root, -1);
+                    Enqueue(RootId, root);
 
                     var workers = new Thread[WorkerCount];
                     for (int i = 0; i < workers.Length; i++)
@@ -641,6 +685,12 @@ namespace DiskSort
                         workers[i].Start();
                     }
                     for (int i = 0; i < workers.Length; i++) workers[i].Join();
+
+                    Rollup();
+                    lock (SessionGate)
+                    {
+                        _lastTree = this;
+                    }
 
                     List<FileRec> files;
                     lock (_heapGate)
@@ -663,12 +713,12 @@ namespace DiskSort
 
             private void Work()
             {
-                string dir;
-                while (!Cancelled && TryTake(out dir))
+                PendingDir item;
+                while (!Cancelled && TryTake(out item))
                 {
                     try
                     {
-                        Enumerate(dir);
+                        Enumerate(item);
                     }
                     catch
                     {
@@ -678,16 +728,16 @@ namespace DiskSort
                 }
             }
 
-            private void Enqueue(string dir)
+            private void Enqueue(int id, string path)
             {
                 lock (_gate)
                 {
-                    _queue.Enqueue(dir);
+                    _queue.Enqueue(new PendingDir { Id = id, Path = path });
                     Monitor.PulseAll(_gate);
                 }
             }
 
-            private bool TryTake(out string dir)
+            private bool TryTake(out PendingDir item)
             {
                 lock (_gate)
                 {
@@ -695,22 +745,68 @@ namespace DiskSort
                     {
                         if (Cancelled)
                         {
-                            dir = null;
+                            item = default(PendingDir);
                             return false;
                         }
                         if (_queue.Count > 0)
                         {
-                            dir = _queue.Dequeue();
+                            item = _queue.Dequeue();
                             _active++;
                             return true;
                         }
                         if (_active == 0)
                         {
-                            dir = null;
+                            item = default(PendingDir);
                             return false;
                         }
                         Monitor.Wait(_gate, 20);
                     }
+                }
+            }
+
+            private int AddNode(string name, int parentId)
+            {
+                lock (_treeGate)
+                {
+                    int id = _nodes.Count;
+                    _nodes.Add(new DirEntry
+                    {
+                        Name = name,
+                        Parent = parentId,
+                        FirstChild = -1,
+                        LastChild = -1,
+                        NextSibling = -1,
+                    });
+                    if (parentId >= 0)
+                    {
+                        DirEntry parent = _nodes[parentId];
+                        if (parent.ChildCount == 0)
+                        {
+                            parent.FirstChild = id;
+                        }
+                        else
+                        {
+                            DirEntry last = _nodes[parent.LastChild];
+                            last.NextSibling = id;
+                            _nodes[parent.LastChild] = last;
+                        }
+                        parent.LastChild = id;
+                        parent.ChildCount = parent.ChildCount + 1;
+                        _nodes[parentId] = parent;
+                    }
+                    return id;
+                }
+            }
+
+            private void Rollup()
+            {
+                // Children always get a higher id than their parent, so one reverse pass totals the tree.
+                for (int i = _nodes.Count - 1; i > 0; i--)
+                {
+                    DirEntry child = _nodes[i];
+                    DirEntry parent = _nodes[child.Parent];
+                    parent.Size += child.Size;
+                    _nodes[child.Parent] = parent;
                 }
             }
 
@@ -723,8 +819,9 @@ namespace DiskSort
                 }
             }
 
-            private void Enumerate(string dir)
+            private void Enumerate(PendingDir item)
             {
+                string dir = item.Path;
                 string key = dir.Length > 3 ? dir.TrimEnd('\\') : dir;
                 lock (_seen)
                 {
@@ -742,6 +839,8 @@ namespace DiskSort
 
                 Interlocked.Increment(ref _directories);
                 bool prefixed = dir.EndsWith("\\", StringComparison.Ordinal);
+                long directSize = 0;
+                int directFiles = 0;
 
                 try
                 {
@@ -761,13 +860,16 @@ namespace DiskSort
                         string full = prefixed ? dir + name : dir + "\\" + name;
                         if ((attributes & FileAttributeDirectory) != 0)
                         {
-                            Enqueue(full);
+                            int childId = AddNode(name, item.Id);
+                            Enqueue(childId, full);
                         }
                         else
                         {
                             long size = ((long)data.SizeHigh << 32) | data.SizeLow;
                             Interlocked.Increment(ref _files);
                             Interlocked.Add(ref _bytes, size);
+                            directSize += size;
+                            directFiles++;
                             Offer(new FileRec
                             {
                                 Name = name,
@@ -785,6 +887,14 @@ namespace DiskSort
                 finally
                 {
                     FindClose(handle);
+                    lock (_treeGate)
+                    {
+                        DirEntry entry = _nodes[item.Id];
+                        entry.DirectSize += directSize;
+                        entry.DirectFiles += directFiles;
+                        entry.Size += directSize;
+                        _nodes[item.Id] = entry;
+                    }
                 }
             }
 
@@ -861,6 +971,12 @@ namespace DiskSort
                     .Append("\",\"label\":\"").Append(Esc(_drive.Label))
                     .Append("\",\"total\":").Append(_drive.Total)
                     .Append(",\"free\":").Append(_drive.Free)
+                    .Append("},\"root\":{\"id\":").Append(RootId)
+                    .Append(",\"name\":\"").Append(Esc(RootPath))
+                    .Append("\",\"size\":").Append(_nodes[RootId].Size)
+                    .Append(",\"directSize\":").Append(_nodes[RootId].DirectSize)
+                    .Append(",\"directCount\":").Append(_nodes[RootId].DirectFiles)
+                    .Append(",\"childCount\":").Append(_nodes[RootId].ChildCount)
                     .Append("},\"files\":[");
 
                 for (int i = 0; i < files.Count; i++)
@@ -930,6 +1046,133 @@ namespace DiskSort
             catch
             {
             }
+        }
+
+        /* --------------------------------------------------------------- folders -- */
+
+        private static void HandleTree(NetworkStream stream, string path)
+        {
+            ScanSession session = _lastTree;
+            if (session == null)
+            {
+                WriteJson(stream, "409 Conflict", "{\"error\":\"Scan a drive first\"}");
+                return;
+            }
+
+            int id = session.RootId;
+            int requested;
+            if (int.TryParse(QueryValue(path, "parent"), out requested)) id = requested;
+            WriteJson(stream, "200 OK", TreeJson(session, id));
+        }
+
+        private static string TreeJson(ScanSession session, int id)
+        {
+            List<DirEntry> nodes = session.Nodes;
+            if (id < 0 || id >= nodes.Count)
+            {
+                return "{\"error\":\"Unknown folder\"}";
+            }
+
+            DirEntry node = nodes[id];
+            var children = new List<int>(Math.Min(node.ChildCount, ChildLimit));
+            for (int child = node.FirstChild; child >= 0; child = nodes[child].NextSibling) children.Add(child);
+            children.Sort((a, b) => nodes[b].Size.CompareTo(nodes[a].Size));
+            if (children.Count > ChildLimit) children.RemoveRange(ChildLimit, children.Count - ChildLimit);
+
+            var json = new StringBuilder(16384);
+            json.Append("{\"id\":").Append(id)
+                .Append(",\"name\":\"").Append(Esc(node.Name))
+                .Append("\",\"size\":").Append(node.Size)
+                .Append(",\"directSize\":").Append(node.DirectSize)
+                .Append(",\"directCount\":").Append(node.DirectFiles)
+                .Append(",\"childCount\":").Append(node.ChildCount)
+                .Append(",\"children\":[");
+
+            for (int i = 0; i < children.Count; i++)
+            {
+                int child = children[i];
+                DirEntry entry = nodes[child];
+                if (i > 0) json.Append(',');
+                json.Append("{\"id\":").Append(child)
+                    .Append(",\"name\":\"").Append(Esc(entry.Name))
+                    .Append("\",\"size\":").Append(entry.Size)
+                    .Append(",\"directSize\":").Append(entry.DirectSize)
+                    .Append(",\"directCount\":").Append(entry.DirectFiles)
+                    .Append(",\"childCount\":").Append(entry.ChildCount)
+                    .Append('}');
+            }
+
+            json.Append("]}");
+            return json.ToString();
+        }
+
+        private static void HandleFind(NetworkStream stream, string path)
+        {
+            ScanSession session = _lastTree;
+            string query = QueryValue(path, "q").Trim();
+            if (session == null || query.Length == 0)
+            {
+                WriteJson(stream, "200 OK", "{\"matches\":[]}");
+                return;
+            }
+
+            int limit = 200;
+            int requested;
+            if (int.TryParse(QueryValue(path, "limit"), out requested) && requested > 0 && requested <= 1000)
+            {
+                limit = requested;
+            }
+            WriteJson(stream, "200 OK", FindJson(session, query, limit));
+        }
+
+        private static string FindJson(ScanSession session, string query, int limit)
+        {
+            List<DirEntry> nodes = session.Nodes;
+            var hits = new List<int>();
+            for (int i = 0; i < nodes.Count; i++)
+            {
+                if (nodes[i].Name.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0) hits.Add(i);
+            }
+
+            hits.Sort((a, b) => nodes[b].Size.CompareTo(nodes[a].Size));
+            if (hits.Count > limit) hits.RemoveRange(limit, hits.Count - limit);
+
+            var json = new StringBuilder(4096);
+            json.Append("{\"matches\":[");
+            for (int i = 0; i < hits.Count; i++)
+            {
+                int id = hits[i];
+                DirEntry node = nodes[id];
+                if (i > 0) json.Append(',');
+                json.Append("{\"id\":").Append(id)
+                    .Append(",\"name\":\"").Append(Esc(node.Name))
+                    .Append("\",\"path\":\"").Append(Esc(PathOf(nodes, id)))
+                    .Append("\",\"size\":").Append(node.Size)
+                    .Append(",\"childCount\":").Append(node.ChildCount)
+                    .Append('}');
+            }
+            json.Append("]}");
+            return json.ToString();
+        }
+
+        private static string PathOf(List<DirEntry> nodes, int id)
+        {
+            var parts = new List<string>();
+            int current = id;
+            while (current >= 0 && current < nodes.Count)
+            {
+                parts.Add(nodes[current].Name);
+                current = nodes[current].Parent;
+            }
+            parts.Reverse();
+
+            var path = new StringBuilder(260);
+            for (int i = 0; i < parts.Count; i++)
+            {
+                if (i > 0 && path.Length > 0 && path[path.Length - 1] != '\\') path.Append('\\');
+                path.Append(parts[i]);
+            }
+            return path.ToString();
         }
 
         private static bool TryWriteLine(NetworkStream stream, string line)

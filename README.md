@@ -1,13 +1,13 @@
 # DiskSort
 
-Finds every file on a drive you pick and ranks them from biggest to smallest, like WizTree —
-but it opens as its own window and stays out of the way.
+Maps every folder on a drive you pick, biggest first, and lets you drill into each one — like
+WizTree's tree, but it opens as its own window and stays out of the way.
 
-![DiskSort](docs/ui-app.png)
+![DiskSort](docs/ui-tree.png)
 
 ## Install
 
-Download `DiskSort.exe` from the [latest release](../../releases/latest) and run it. One ~80 KB
+Download `DiskSort.exe` from the [latest release](../../releases/latest) and run it. One ~105 KB
 file, no installer, no admin rights, no runtime to download (it uses the .NET Framework that
 ships with Windows). The window opens automatically; the scan is read-only, so nothing on your
 disk is changed.

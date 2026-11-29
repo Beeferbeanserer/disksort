@@ -152,7 +152,7 @@
                     <circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.8" />
                     <path d="M16 16l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
                   </svg>
-                  <input id="search" type="search" placeholder="Search files" aria-label="Search files" />
+                  <input id="search" type="search" placeholder="Search folders" aria-label="Search folders" />
                 </div>
                 <select id="sort" aria-label="Sort order">
                   <option value="desc">Largest first</option>
@@ -163,16 +163,12 @@
 
             <div class="th">
               <span>Name</span>
+              <span class="right">% of parent</span>
               <span class="right">Size</span>
-              <span class="right">% of Drive</span>
-              <span class="right">Modified</span>
             </div>
 
             <div id="rows" class="rows"></div>
 
-            <div id="more" class="more" hidden>
-              <button id="showMore" class="ghost" type="button">Show more</button>
-            </div>
             <p class="footnote" id="footnote"></p>
           </div>
 
@@ -240,8 +236,8 @@
           <div class="empty-inner">
             <h1>What’s eating your drive?</h1>
             <p>
-              Pick a drive and DiskSort ranks every file on it from biggest to smallest.
-              Read-only — nothing on your disk is changed.
+              Pick a drive and DiskSort maps every folder on it, biggest first. Open a folder to keep
+              drilling down. Read-only — nothing on your disk is changed.
             </p>
           </div>
         </section>

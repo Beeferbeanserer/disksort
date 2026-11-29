@@ -1,6 +1,5 @@
 const $ = (selector) => document.querySelector(selector);
 
-const PAGE = 250;
 const TOP_N = 5000;
 
 const state = {
@@ -11,9 +10,15 @@ const state = {
   result: null,
   order: "desc",
   query: "",
-  shown: PAGE,
   samples: [],
   lastSample: null,
+  root: null,
+  byId: new Map(),
+  children: new Map(),
+  expanded: new Set(),
+  searchResults: null,
+  searching: false,
+  searchTimer: null,
 };
 
 /* ------------------------------------------------------------- formatting -- */
@@ -323,7 +328,12 @@ async function startScan() {
   state.result = null;
   state.query = "";
   state.order = "desc";
-  state.shown = PAGE;
+  state.root = null;
+  state.byId = new Map();
+  state.children = new Map();
+  state.expanded = new Set();
+  state.searchResults = null;
+  state.searching = false;
   $("#search").value = "";
   $("#sort").value = "desc";
   state.controller = new AbortController();
@@ -359,7 +369,7 @@ async function startScan() {
         if (message.type === "progress") {
           updateProgress(message);
         } else if (message.type === "done") {
-          finishScan(message.result);
+          await finishScan(message.result);
           return;
         } else if (message.type === "error") {
           throw new Error(message.message || "Scan failed");
@@ -385,15 +395,36 @@ async function startScan() {
   }
 }
 
-function finishScan(result) {
+async function finishScan(result) {
   state.result = result;
-  state.shown = PAGE;
   state.selected = result.drive.id;
+  state.root = null;
+  state.byId = new Map();
+  state.children = new Map();
+  state.expanded = new Set();
+  state.query = "";
+  state.searchResults = null;
+  state.searching = false;
+  $("#search").value = "";
+
   hide($("#progressPanel"));
   hide($("#emptyState"));
   show($("#results"));
 
-  $("#resultsTitle").textContent = `Largest files on ${result.drive.id}`;
+  const root = {
+    id: result.root.id,
+    name: result.root.name,
+    size: result.root.size,
+    directSize: result.root.directSize,
+    directCount: result.root.directCount,
+    childCount: result.root.childCount,
+    parentId: null,
+  };
+  state.root = root;
+  state.byId.set(root.id, root);
+  state.expanded.add(root.id);
+
+  $("#resultsTitle").textContent = `Folders on ${result.drive.id}`;
   $("#resultsSub").textContent = `${fmtCount(result.totalFiles)} files · ${fmtBytes(
     result.totalBytes,
   )} · ${fmtDuration(result.durationMs)}`;
@@ -402,26 +433,157 @@ function finishScan(result) {
   notes.push(`Read-only scan finished at ${new Date(result.finishedAt).toLocaleTimeString()}.`);
   if (result.errors) notes.push(`${fmtCount(result.errors)} folders were unreadable.`);
   if (result.symlinks) notes.push(`${fmtCount(result.symlinks)} symbolic links skipped.`);
-  notes.push("Click a row to copy its full path.");
+  notes.push("Click the arrow to open a folder, click its name to copy the full path.");
   $("#footnote").textContent = notes.join(" ");
 
   paintDrive();
   renderRows();
   renderTypes(result.files);
+
+  try {
+    await loadChildren(root.id);
+  } catch (error) {
+    toast(error.message);
+  }
+  renderRows();
 }
 
 /* ----------------------------------------------------------------- table -- */
 
-function visibleFiles() {
-  if (!state.result) return [];
-  const query = state.query.trim().toLowerCase();
-  let files = state.result.files;
-  if (query) {
-    files = files.filter(
-      (file) => file.name.toLowerCase().includes(query) || file.path.toLowerCase().includes(query),
-    );
+function nodePath(node) {
+  const parts = [];
+  let current = node;
+  while (current) {
+    parts.push(current.name);
+    current = current.parentId === null || current.parentId === undefined ? null : state.byId.get(current.parentId);
   }
-  return state.order === "asc" ? files.slice().reverse() : files;
+  parts.reverse();
+
+  let path = parts.shift() ?? "";
+  for (const part of parts) {
+    if (!path.endsWith("\\")) path += "\\";
+    path += part;
+  }
+  return path;
+}
+
+async function loadChildren(id) {
+  const response = await fetch(`/api/tree?parent=${encodeURIComponent(id)}`, { cache: "no-store" });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || `Could not open that folder (${response.status})`);
+
+  const children = (data.children || []).map((child) => ({ ...child, parentId: id }));
+  state.children.set(id, children);
+  for (const child of children) state.byId.set(child.id, child);
+  return children;
+}
+
+async function toggleNode(node) {
+  if (state.expanded.has(node.id)) {
+    state.expanded.delete(node.id);
+    renderRows();
+    return;
+  }
+
+  state.expanded.add(node.id);
+  renderRows();
+  if (state.children.has(node.id)) return;
+
+  try {
+    await loadChildren(node.id);
+  } catch (error) {
+    state.expanded.delete(node.id);
+    toast(error.message);
+  }
+  renderRows();
+}
+
+function treeRows() {
+  const rows = [];
+  const root = state.root ? state.byId.get(state.root.id) : null;
+  if (!root) return rows;
+  rows.push({ node: root, parentSize: root.size || 1, depth: 0 });
+
+  const direction = state.order === "asc" ? 1 : -1;
+
+  const walk = (node, depth) => {
+    if (!state.expanded.has(node.id)) return;
+    const children = state.children.get(node.id);
+    if (!children) {
+      rows.push({ loading: true, depth });
+      return;
+    }
+
+    const items = children.map((child) => ({ node: child, depth, parentSize: node.size || 1 }));
+    if (node.childCount > children.length) {
+      items.push({
+        depth,
+        parentSize: node.size || 1,
+        node: {
+          id: `more:${node.id}`,
+          name: `… ${fmtCount(node.childCount - children.length)} smaller folders not listed`,
+          size: 0,
+          parentId: node.id,
+          childCount: 0,
+          directCount: 0,
+          isNote: true,
+        },
+      });
+    }
+    if (node.directCount > 0) {
+      items.push({
+        depth,
+        parentSize: node.size || 1,
+        node: {
+          id: `files:${node.id}`,
+          name: `[${fmtCount(node.directCount)} files]`,
+          size: node.directSize,
+          parentId: node.id,
+          childCount: 0,
+          directCount: 0,
+          isFiles: true,
+        },
+      });
+    }
+
+    items.sort((a, b) => (a.node.size - b.node.size) * direction);
+    for (const item of items) {
+      rows.push(item);
+      if (!item.node.isFiles && !item.node.isNote) walk(item.node, depth + 1);
+    }
+  };
+
+  walk(root, 1);
+  return rows;
+}
+
+let searchToken = 0;
+
+async function runSearch(query) {
+  const token = ++searchToken;
+  if (!query) {
+    state.searchResults = null;
+    state.searching = false;
+    renderRows();
+    return;
+  }
+
+  state.searching = true;
+  renderRows();
+
+  try {
+    const response = await fetch(`/api/find?q=${encodeURIComponent(query)}&limit=200`, { cache: "no-store" });
+    const data = await response.json();
+    if (token !== searchToken) return;
+    state.searchResults = Array.isArray(data.matches) ? data.matches : [];
+  } catch (error) {
+    if (token !== searchToken) return;
+    state.searchResults = [];
+    toast(error.message);
+  }
+
+  state.searching = false;
+  renderRows();
 }
 
 async function copyPath(path) {
@@ -433,65 +595,97 @@ async function copyPath(path) {
   }
 }
 
-function fileGlyph(color) {
-  return `<span class="file-glyph" style="color:${color};background:${color}1f">
-    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path d="M7 3.5h6.5L19 9v11.5H7z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-      <path d="M13.5 3.5V9H19" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
-    </svg>
-  </span>`;
+const CARET_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" /></svg>`;
+
+const FOLDER_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M3 7.6A2.6 2.6 0 0 1 5.6 5h3.1l1.9 2.1h7.8A2.6 2.6 0 0 1 21 9.7v7.7A2.6 2.6 0 0 1 18.4 20H5.6A2.6 2.6 0 0 1 3 17.4V7.6Z" fill="currentColor" /></svg>`;
+
+const FILE_SVG = `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7 3.5h6.4L19 9.1v11.4H7z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" /><path d="M13.4 3.5V9H19" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" /></svg>`;
+
+function percentText(share) {
+  if (!Number.isFinite(share) || share <= 0) return "0.0%";
+  return share >= 0.1 ? `${share.toFixed(1)}%` : "<0.1%";
+}
+
+function makeRow(node, depth, parentSize, matchPath) {
+  const files = Boolean(node.isFiles);
+  const note = Boolean(node.isNote);
+  const canExpand = !matchPath && !files && !note && (node.childCount > 0 || node.directCount > 0);
+  const open = canExpand && state.expanded.has(node.id);
+
+  const row = document.createElement("div");
+  row.className = files ? "row is-files" : note ? "row is-note" : "row";
+  row.dataset.id = String(node.id);
+  row.title = matchPath ? "Copy full path" : files ? "Files inside this folder" : "Copy full path";
+
+  const indent = Math.max(0, depth) * 16;
+  row.innerHTML = `
+    <span class="row-name">
+      <span class="tree-indent" style="width:${indent}px" aria-hidden="true"></span>
+      ${
+        canExpand
+          ? `<button class="caret${open ? " is-open" : ""}" type="button" aria-label="${
+              open ? "Collapse" : "Expand"
+            }">${CARET_SVG}</button>`
+          : '<span class="caret-spacer" aria-hidden="true"></span>'
+      }
+      ${note ? '<span class="node-glyph" aria-hidden="true"></span>' : `<span class="node-glyph${files ? " is-files" : ""}">${files ? FILE_SVG : FOLDER_SVG}</span>`}
+      <span class="node-text">
+        <span class="node-name"></span>
+        ${matchPath ? '<span class="node-path"></span>' : ""}
+      </span>
+    </span>
+    <span class="row-pct">${matchPath || note ? "" : '<span class="mini-bar"><span></span></span><span class="pct-text"></span>'}</span>
+    <span class="row-size"></span>`;
+
+  row.querySelector(".node-name").textContent = node.name;
+  if (matchPath) row.querySelector(".node-path").textContent = matchPath;
+  row.querySelector(".row-size").textContent = note ? "" : fmtBytes(node.size);
+
+  if (!matchPath && !note) {
+    const share = parentSize ? Math.min(100, (node.size / parentSize) * 100) : 0;
+    row.querySelector(".mini-bar span").style.width = `${share > 0 ? Math.max(1.5, share).toFixed(2) : 0}%`;
+    row.querySelector(".pct-text").textContent = percentText(share);
+  }
+
+  return row;
 }
 
 function renderRows() {
-  const rowsHost = $("#rows");
-  const files = visibleFiles();
-  const visible = files.slice(0, state.shown);
-  const drive = selectedDrive();
-  const driveTotal = drive?.total || 1;
+  const host = $("#rows");
+  host.innerHTML = "";
+  if (!state.result) return;
 
-  rowsHost.innerHTML = "";
+  const query = state.query.trim();
+  if (query) {
+    if (state.searching) {
+      host.innerHTML = '<p class="hint pad">Searching folders…</p>';
+      return;
+    }
+    const matches = state.searchResults || [];
+    if (!matches.length) {
+      host.innerHTML = '<p class="hint pad">No folder names match that search.</p>';
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    for (const match of matches) fragment.appendChild(makeRow(match, 0, 0, match.path));
+    host.appendChild(fragment);
+    return;
+  }
+
   const fragment = document.createDocumentFragment();
-
-  visible.forEach((file) => {
-    const share = Math.min(100, (file.size / driveTotal) * 100);
-    const group = typeOf(file.name);
-
-    const row = document.createElement("div");
-    row.className = "row";
-    row.title = "Copy full path";
-    row.innerHTML = `
-      <span class="row-name">
-        ${fileGlyph(group.color)}
-        <span class="file-text">
-          <span class="file-name"></span>
-          <span class="file-path"></span>
-        </span>
-      </span>
-      <span class="row-size">${fmtBytes(file.size)}</span>
-      <span class="row-pct">
-        <span class="mini-bar"><span style="width:${Math.max(0.6, (file.size / (state.result.files[0]?.size || 1)) * 100).toFixed(2)}%"></span></span>
-        <span class="pct-text">${share >= 0.1 ? share.toFixed(1) : share > 0 ? "<0.1" : "0"}%</span>
-      </span>
-      <span class="row-date">${fmtDate(file.mtime)}</span>`;
-
-    row.querySelector(".file-name").textContent = file.name;
-    row.querySelector(".file-path").textContent = parentOf(file.path, file.name);
-    row.addEventListener("click", () => copyPath(file.path));
-    fragment.appendChild(row);
-  });
-
-  rowsHost.appendChild(fragment);
-
-  const more = $("#more");
-  more.hidden = visible.length >= files.length;
-  if (!more.hidden) {
-    $("#showMore").textContent = `Show more (${fmtCount(files.length - visible.length)} left)`;
+  for (const item of treeRows()) {
+    if (item.loading) {
+      const row = document.createElement("div");
+      row.className = "row is-loading";
+      row.innerHTML = `<span class="row-name"><span class="tree-indent" style="width:${
+        item.depth * 16
+      }px" aria-hidden="true"></span><span class="node-name">Loading…</span></span>`;
+      fragment.appendChild(row);
+      continue;
+    }
+    fragment.appendChild(makeRow(item.node, item.depth, item.parentSize));
   }
-
-  if (!files.length) {
-    rowsHost.innerHTML = '<p class="hint" style="padding:18px">No files match that filter.</p>';
-    more.hidden = true;
-  }
+  host.appendChild(fragment);
 }
 
 /* ---------------------------------------------------------------- theme -- */
@@ -667,19 +861,39 @@ $("#refreshDrives").addEventListener("click", async () => {
 
 $("#search").addEventListener("input", (event) => {
   state.query = event.target.value;
-  state.shown = PAGE;
-  renderRows();
+  clearTimeout(state.searchTimer);
+  state.searchTimer = setTimeout(() => runSearch(state.query.trim()), 160);
 });
 
 $("#sort").addEventListener("change", (event) => {
   state.order = event.target.value === "asc" ? "asc" : "desc";
-  state.shown = PAGE;
   renderRows();
 });
 
-$("#showMore").addEventListener("click", () => {
-  state.shown += PAGE;
-  renderRows();
+$("#rows").addEventListener("click", (event) => {
+  const row = event.target.closest(".row");
+  if (!row || !row.dataset.id) return;
+
+  if (event.target.closest(".caret")) {
+    const node = state.byId.get(Number(row.dataset.id));
+    if (node) toggleNode(node);
+    return;
+  }
+
+  if (row.classList.contains("is-note")) {
+    toast("Only the largest 5,000 folders here are listed — search to find the rest");
+    return;
+  }
+
+  if (row.classList.contains("is-files")) {
+    toast("Those are files sitting directly in this folder");
+    return;
+  }
+
+  const match = (state.searchResults || []).find((entry) => String(entry.id) === row.dataset.id);
+  const node = state.byId.get(Number(row.dataset.id));
+  const path = match?.path ?? (node ? nodePath(node) : "");
+  if (path) copyPath(path);
 });
 
 loadDrives()
