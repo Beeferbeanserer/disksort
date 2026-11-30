@@ -1623,6 +1623,246 @@ button.danger:disabled {
   color: var(--muted);
 }
 
+/* duplicates */
+.dupes-progress {
+  margin: 0 18px 14px;
+}
+
+.dupes-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.dupes-summary strong {
+  color: var(--ink);
+  font-weight: 620;
+}
+
+.dupes-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 18px 12px;
+}
+
+.dupes-filters select {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--panel-2);
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.dupes-filters .search input {
+  height: 32px;
+  width: 200px;
+  font-size: 12.5px;
+}
+
+.dupes-filters select:focus,
+.dupes-filters .search input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.dupes-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 18px 18px;
+}
+
+.dupe-empty {
+  flex: none;
+  margin: 0;
+  padding: 28px 4px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.dupe-group {
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+
+.dupe-head {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 14px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.dupe-head:hover {
+  background: var(--hover);
+}
+
+.dupe-caret svg {
+  width: 14px;
+  height: 14px;
+  color: var(--faint);
+  transition: transform 0.15s ease;
+}
+
+.dupe-caret.is-open svg {
+  transform: rotate(90deg);
+}
+
+.dupe-head-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.dupe-count {
+  font-size: 13px;
+  font-weight: 620;
+}
+
+.dupe-name {
+  color: var(--muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dupe-size {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.dupe-take {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  min-width: 92px;
+}
+
+.dupe-take strong {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.dupe-take span {
+  color: var(--faint);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.dupe-copies {
+  border-top: 1px solid var(--line);
+}
+
+.dupe-copy {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px;
+  border-top: 1px solid var(--row-line);
+}
+
+.dupe-copy:first-child {
+  border-top: 0;
+}
+
+.dupe-tag {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dupe-tag.is-keep {
+  border-color: rgba(52, 211, 153, 0.4);
+  background: rgba(52, 211, 153, 0.12);
+  color: #34d399;
+  cursor: default;
+}
+
+.dupe-copy-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dupe-copy-path {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dupe-copy-meta {
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.dupe-copy-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.link-btn {
+  padding: 4px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.link-btn:hover {
+  color: var(--ink);
+}
+
+.link-btn.is-danger {
+  color: #fb7185;
+}
+
+.dupe-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 10px 14px 12px;
+}
+
 /* temp folders */
 .temp-th {
   display: grid;

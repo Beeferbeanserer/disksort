@@ -52,7 +52,7 @@ namespace DiskSort
 
     internal static class Program
     {
-        internal const string Version = "1.0.20"; // rewritten by scripts/release.ts
+        internal const string Version = "1.1.0"; // rewritten by scripts/release.ts
 
         private const int TopN = 5000;
         private const int CacheMagic = 0x44534F52; // "DSOR"
@@ -153,6 +153,28 @@ namespace DiskSort
                 Log("another instance answered on port " + _port + "; showing its window");
                 if (!silent) OpenWindow();
                 return;
+            }
+
+            // Windows only exposes the NTFS file table to administrators; without it every scan walks
+            // the folders instead of reading the index in a couple of seconds. Ask once at launch so
+            // starting the app from a shortcut still gets the fast scan.
+            if (!takeover && !silent && !IsElevated() &&
+                Environment.GetEnvironmentVariable("DISKSORT_NO_ELEVATE") != "1")
+            {
+                try
+                {
+                    var elevated = new ProcessStartInfo(Assembly.GetExecutingAssembly().Location);
+                    elevated.UseShellExecute = true;
+                    elevated.Verb = "runas";
+                    elevated.Arguments = "--elevated";
+                    Process.Start(elevated);
+                    Log("not elevated; asked Windows to restart as administrator");
+                    return;
+                }
+                catch (Exception error)
+                {
+                    Log("elevation refused (" + error.Message + "); scanning without admin rights");
+                }
             }
 
             // The previous process may still hold the socket for a moment after
@@ -463,6 +485,26 @@ namespace DiskSort
                     {
                         HandleRestore(stream, path);
                     }
+                    else if (path.StartsWith("/api/dupes/start", StringComparison.Ordinal) && method == "POST")
+                    {
+                        HandleDupesStart(stream, path);
+                    }
+                    else if (path == "/api/dupes/progress")
+                    {
+                        WriteJson(stream, "200 OK", DupesProgressJson());
+                    }
+                    else if (path == "/api/dupes/result")
+                    {
+                        WriteJson(stream, "200 OK", DupesResultJson());
+                    }
+                    else if (path == "/api/dupes/cancel" && method == "POST")
+                    {
+                        HandleDupesCancel(stream);
+                    }
+                    else if (path.StartsWith("/api/dupes/delete", StringComparison.Ordinal) && method == "POST")
+                    {
+                        HandleDupesDelete(stream, path);
+                    }
                     else if (path == "/api/elevate" && method == "POST")
                     {
                         HandleElevate(stream);
@@ -525,6 +567,7 @@ namespace DiskSort
                     && !path.StartsWith("/api/find", StringComparison.Ordinal)
                     && !path.StartsWith("/api/open", StringComparison.Ordinal)
                     && !path.StartsWith("/api/restore", StringComparison.Ordinal)
+                    && !path.StartsWith("/api/dupes", StringComparison.Ordinal)
                     && !path.StartsWith("/api/delete", StringComparison.Ordinal))
                 {
                     path = path.Substring(0, query);
@@ -830,6 +873,20 @@ namespace DiskSort
             }
 
             /// <summary>
+            /// A record fragment. Heavily fragmented files keep $FILE_NAME or $DATA in extension records,
+            /// so those pieces are collected here and merged back onto their base record.
+            /// </summary>
+            public struct ExtRaw
+            {
+                public long Base;
+                public long Parent;
+                public string Name;
+                public long Size;
+                public bool Directory;
+                public bool FromBase;
+            }
+
+            /// <summary>
             /// Fills the directory and file lists from $MFT. Returns null on success. The progress callback
             /// receives the running totals (files, file bytes, folder records) parsed so far.
             /// </summary>
@@ -894,6 +951,7 @@ namespace DiskSort
                     int lanes = Math.Min(6, Math.Max(1, Environment.ProcessorCount / 2));
                     var laneDirs = new List<DirRaw>[lanes];
                     var laneFiles = new List<FileRaw>[lanes];
+                    var laneFrags = new List<ExtRaw>[lanes];
                     var progressBytes = new long[1];
                     var liveFiles = new long[1];
                     var liveBytes = new long[1];
@@ -903,6 +961,7 @@ namespace DiskSort
                     {
                         var localDirs = new List<DirRaw>(65536);
                         var localFiles = new List<FileRaw>(262144);
+                        var localFrags = new List<ExtRaw>();
                         var buffer = new byte[chunkBytes];
 
                         using (var reader = CreateFileW(@"\\.\" + drive.TrimEnd('\\'), GenericRead, ShareAll, IntPtr.Zero, OpenExisting, 0, IntPtr.Zero))
@@ -924,7 +983,7 @@ namespace DiskSort
                                 int records = read / size;
                                 int filesBefore = localFiles.Count;
                                 int dirsBefore = localDirs.Count;
-                                for (int r = 0; r < records; r++) ParseOne(buffer, r * size, size, localDirs, localFiles);
+                                for (int r = 0; r < records; r++) ParseOne(buffer, r * size, size, localDirs, localFiles, localFrags);
                                 Interlocked.Add(ref progressBytes[0], read);
 
                                 if (progress != null)
@@ -941,6 +1000,7 @@ namespace DiskSort
 
                         laneDirs[lane] = localDirs;
                         laneFiles[lane] = localFiles;
+                        laneFrags[lane] = localFrags;
                     });
 
                     for (int lane = 0; lane < lanes; lane++)
@@ -951,6 +1011,57 @@ namespace DiskSort
                             files.AddRange(laneFiles[lane]);
                         }
                     }
+
+                    // Records whose $FILE_NAME or $DATA sat in extension records were kept as fragments;
+                    // merge them onto the base record so big fragmented files are not lost from the totals.
+                    var merged = new Dictionary<long, ExtRaw>();
+                    for (int lane = 0; lane < lanes; lane++)
+                    {
+                        List<ExtRaw> list = laneFrags[lane];
+                        if (list == null) continue;
+
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            ExtRaw frag = list[i];
+                            ExtRaw agg;
+                            if (!merged.TryGetValue(frag.Base, out agg))
+                            {
+                                merged[frag.Base] = frag;
+                                continue;
+                            }
+
+                            if (agg.Name == null && frag.Name != null)
+                            {
+                                agg.Name = frag.Name;
+                                agg.Parent = frag.Parent;
+                            }
+                            if (frag.Size > agg.Size) agg.Size = frag.Size;
+                            agg.Directory |= frag.Directory;
+                            agg.FromBase |= frag.FromBase;
+                            merged[frag.Base] = agg;
+                        }
+                    }
+
+                    int recovered = 0;
+                    foreach (ExtRaw agg in merged.Values)
+                    {
+                        // Only records the first pass could not finish are rebuilt here; whole records are already in.
+                        if (!agg.FromBase || agg.Name == null || agg.Parent < 0) continue;
+                        if (agg.Name == "$BadClus") continue;
+
+                        if (agg.Directory)
+                        {
+                            dirs.Add(new DirRaw { Record = agg.Base, Parent = agg.Parent, Name = agg.Name });
+                        }
+                        else if (agg.Size > 0)
+                        {
+                            files.Add(new FileRaw { Parent = agg.Parent, Name = agg.Name, Size = agg.Size });
+                        }
+                        else continue;
+
+                        recovered++;
+                    }
+                    if (DebugMft) Log("MFT: recovered " + recovered + " records from extension fragments");
 
                     totalSize = Interlocked.Read(ref progressBytes[0]);
                 }
@@ -1042,7 +1153,7 @@ namespace DiskSort
                 }
             }
 
-            private static void ParseOne(byte[] buffer, int offset, int recordSize, List<DirRaw> dirs, List<FileRaw> files)
+            private static void ParseOne(byte[] buffer, int offset, int recordSize, List<DirRaw> dirs, List<FileRaw> files, List<ExtRaw> frags)
             {
                 {
                     if (buffer[offset] != 'F' || buffer[offset + 1] != 'I' || buffer[offset + 2] != 'L' || buffer[offset + 3] != 'E') return;
@@ -1054,6 +1165,8 @@ namespace DiskSort
                     if ((flags & 1) == 0) return;
 
                     long record = (uint)BitConverter.ToInt32(buffer, offset + 0x2C);
+                    // Extension records point at the record that owns the file's name and $DATA header.
+                    long baseRef = BitConverter.ToInt64(buffer, offset + 0x20) & 0x0000FFFFFFFFFFFFL;
                     long parent = -1;
                     string name = null;
                     int nameValueOffset = -1;
@@ -1090,8 +1203,9 @@ namespace DiskSort
                                 }
                             }
                         }
-                        else if (type == 0x80)
+                        else if (type == 0x80 && buffer[p + 9] == 0)
                         {
+                            // Unnamed $DATA only: named streams (Zone.Identifier and friends) are not the file's size.
                             hasData = true;
                             size = nonResident ? BitConverter.ToInt64(buffer, p + 0x30) : BitConverter.ToInt32(buffer, p + 0x10);
                         }
@@ -1099,10 +1213,42 @@ namespace DiskSort
                         p += attributeLength;
                     }
 
-                    if (name == null || parent < 0) return;
+                    if (DebugMft && size >= 1073741824L)
+                    {
+                        Log("MFT huge rec=" + record + " base=" + baseRef + " flags=" + flags + " dir=" + directory +
+                            " hasData=" + hasData + " name=" + (name ?? "(none)") + " size=" + size);
+                    }
+                    if (baseRef != 0)
+                    {
+                        // An extension record: its name and data size belong to the base record.
+                        if (name != null || size > 0)
+                        {
+                            frags.Add(new ExtRaw { Base = baseRef, Parent = parent, Name = name, Size = size, Directory = directory });
+                        }
+                        return;
+                    }
+
+                    // A record can stand on its own only with a name and its own $DATA (or a folder).
+                    // Otherwise its other half lives in extension records and the pair is merged later.
+                    if (name == null || (!directory && !hasData))
+                    {
+                        if (size > 0 || directory || name != null)
+                        {
+                            frags.Add(new ExtRaw
+                            {
+                                Base = record,
+                                Parent = parent,
+                                Name = name,
+                                Size = size,
+                                Directory = directory,
+                                FromBase = true,
+                            });
+                        }
+                        return;
+                    }
+                    if (parent < 0) return;
                     // $BadClus describes the whole volume as one sparse file; every other tool ignores it.
                     if (name == "$BadClus") return;
-                    if (!directory && !hasData) return;
                     if (DebugMft) Interlocked.Increment(ref parsedNamed);
                     if (DebugMft && directory && name.Length == 1 && Interlocked.Increment(ref shortDirs) <= 8)
                     {
@@ -2113,25 +2259,35 @@ namespace DiskSort
 
             WriteHead(stream, "200 OK", "application/x-ndjson; charset=utf-8", -1);
 
+            // The duplicate check reads whole files; make it stand aside so this scan keeps its speed.
+            _scanActive = true;
+
             var session = new ScanSession(drive);
             var runner = new Thread(session.Run);
             runner.IsBackground = true;
             runner.Start();
 
-            while (!session.Finished)
+            try
             {
-                Thread.Sleep(120);
-                if (session.Finished) break;
-                if (!TryWriteLine(stream, session.ProgressJson()))
+                while (!session.Finished)
                 {
-                    session.Cancelled = true;
-                    break;
+                    Thread.Sleep(120);
+                    if (session.Finished) break;
+                    if (!TryWriteLine(stream, session.ProgressJson()))
+                    {
+                        session.Cancelled = true;
+                        break;
+                    }
+                }
+
+                if (session.Finished && !session.Cancelled && session.Result != null)
+                {
+                    TryWriteLine(stream, session.Result);
                 }
             }
-
-            if (session.Finished && !session.Cancelled && session.Result != null)
+            finally
             {
-                TryWriteLine(stream, session.Result);
+                _scanActive = false;
             }
 
             try
@@ -3009,6 +3165,738 @@ namespace DiskSort
             if (op == '>') { minSize = bytes; maxSize = -1; }
             else if (op == '<') { maxSize = bytes; minSize = -1; }
             else { minSize = bytes; maxSize = bytes; }
+        }
+
+        /* ------------------------------------------------------------ duplicates -- */
+
+        private const int DupePrefixBytes = 65536;
+        private const int DupeBufferBytes = 1048576;
+
+        private sealed class DupCopy
+        {
+            public string Path;
+            public long Mtime;
+            public int Risk;
+            public string Why;
+        }
+
+        private sealed class DupGroup
+        {
+            public string Id;
+            public long Size;
+            public List<DupCopy> Copies = new List<DupCopy>();
+
+            public long Reclaimable { get { return Size * Math.Max(0, Copies.Count - 1); } }
+        }
+
+        private sealed class DupEntry
+        {
+            public string Path;
+            public long Size;
+        }
+
+        private sealed class DupesRun
+        {
+            public volatile bool Cancel;
+            public volatile string State = "idle";
+            public long Checked;
+            public long Skipped;
+            public long BytesRead;
+            public long Candidates;
+            public long ElapsedMs;
+            public string Error = string.Empty;
+            public string Drive = string.Empty;
+            public long Min;
+            public DateTime StartedAt = DateTime.UtcNow;
+            public List<DupGroup> Groups = new List<DupGroup>();
+            /// <summary>Results kept when a fresh run is cancelled, so they stay deletable.</summary>
+            public List<DupGroup> PreviousGroups;
+        }
+
+        private static readonly object DupesGate = new object();
+        private static volatile DupesRun _dupes;
+        /// <summary>A scan is running; duplicate hashing waits so the scan keeps the disk.</summary>
+        private static volatile bool _scanActive;
+
+        private static bool WaitForScan(DupesRun run)
+        {
+            while (_scanActive && !run.Cancel) Thread.Sleep(50);
+            return !run.Cancel;
+        }
+
+        private static void HandleDupesStart(NetworkStream stream, string path)
+        {
+            string drive = QueryValue(path, "drive");
+            if (drive.Length == 0) drive = "C:";
+            drive = drive.TrimEnd('\\');
+
+            long min;
+            if (!long.TryParse(QueryValue(path, "min"), out min) || min < 0) min = 1048576;
+
+            var run = new DupesRun { State = "running", Drive = drive, Min = min, StartedAt = DateTime.UtcNow };
+            lock (DupesGate)
+            {
+                if (_dupes != null && _dupes.State == "running")
+                {
+                    WriteJson(stream, "409 Conflict", "{\"error\":\"A duplicate check is already running\"}");
+                    return;
+                }
+                if (_dupes != null && _dupes.Groups.Count > 0) run.PreviousGroups = _dupes.Groups;
+                _dupes = run;
+            }
+
+            var thread = new Thread(delegate () { RunDupes(run); });
+            thread.IsBackground = true;
+            thread.Start();
+
+            WriteJson(stream, "200 OK", "{\"started\":true,\"drive\":\"" + Esc(drive) + "\",\"min\":" + min + "}");
+        }
+
+        private static void HandleDupesCancel(NetworkStream stream)
+        {
+            DupesRun run = _dupes;
+            if (run != null && run.State == "running") run.Cancel = true;
+            WriteJson(stream, "200 OK", "{\"cancelling\":true}");
+        }
+
+        /// <summary>
+        /// Groups the indexed files by size, samples the start, middle and end of every file whose
+        /// size is shared, then fully hashes only the files whose samples match. Read-only throughout.
+        /// </summary>
+        private static void RunDupes(DupesRun run)
+        {
+            try
+            {
+                string root = run.Drive.EndsWith("\\", StringComparison.Ordinal) ? run.Drive : run.Drive + "\\";
+                ScanSession session = _lastTree;
+                bool indexed = session != null && session.Index != null &&
+                    string.Equals(session.RootPath.TrimEnd('\\'), root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+
+                var entries = new List<DupEntry>();
+                if (indexed) CollectIndexed(session, entries, run.Min, run);
+                else CollectWalk(root, entries, run.Min, run);
+
+                run.Candidates = entries.Count;
+                if (run.Cancel) { FinishDupes(run, "cancelled", null); return; }
+                if (entries.Count == 0) { FinishDupes(run, "done", new List<DupGroup>()); return; }
+
+                var prefixes = new string[entries.Count];
+                var options = new ParallelOptions();
+                options.MaxDegreeOfParallelism = Math.Max(2, Math.Min(16, Environment.ProcessorCount));
+
+                try
+                {
+                    Parallel.For(0, entries.Count, options, delegate (int i)
+                    {
+                        if (run.Cancel) return;
+                        prefixes[i] = PrefixHash(entries[i], run);
+                    });
+                }
+                catch (Exception error)
+                {
+                    Log("Duplicate prefix pass stopped: " + error.Message);
+                }
+
+                if (run.Cancel) { FinishDupes(run, "cancelled", null); return; }
+
+                var byPrefix = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+                for (int i = 0; i < prefixes.Length; i++)
+                {
+                    if (prefixes[i] == null) continue;
+                    List<int> bucket;
+                    if (!byPrefix.TryGetValue(prefixes[i], out bucket))
+                    {
+                        bucket = new List<int>(2);
+                        byPrefix[prefixes[i]] = bucket;
+                    }
+                    bucket.Add(i);
+                }
+
+                // One bucket at a time, biggest reclaimable first, so confirmed groups reach the page
+                // while the rest of the drive is still being read instead of only at the very end.
+                var buckets = new List<List<int>>();
+                foreach (KeyValuePair<string, List<int>> pair in byPrefix)
+                {
+                    if (pair.Value.Count >= 2) buckets.Add(pair.Value);
+                }
+                byPrefix.Clear();
+
+                buckets.Sort(delegate (List<int> a, List<int> b)
+                {
+                    long left = entries[a[0]].Size * (a.Count - 1);
+                    long right = entries[b[0]].Size * (b.Count - 1);
+                    return right.CompareTo(left);
+                });
+
+                int fullHashed = 0;
+                try
+                {
+                    Parallel.For(0, buckets.Count, options, delegate (int b)
+                    {
+                        if (!WaitForScan(run)) return;
+                        List<int> bucket = buckets[b];
+                        var hashes = new string[bucket.Count];
+                        for (int i = 0; i < bucket.Count; i++)
+                        {
+                            if (run.Cancel) return;
+                            hashes[i] = FullHash(entries[bucket[i]], run);
+                        }
+                        Interlocked.Add(ref fullHashed, bucket.Count);
+
+                        var byHash = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+                        for (int i = 0; i < hashes.Length; i++)
+                        {
+                            if (hashes[i] == null) continue;
+                            List<int> same;
+                            if (!byHash.TryGetValue(hashes[i], out same))
+                            {
+                                same = new List<int>(2);
+                                byHash[hashes[i]] = same;
+                            }
+                            same.Add(bucket[i]);
+                        }
+
+                        var confirmed = new List<DupGroup>();
+                        foreach (KeyValuePair<string, List<int>> pair in byHash)
+                        {
+                            if (pair.Value.Count < 2) continue;
+                            var group = new DupGroup { Id = pair.Key, Size = entries[pair.Value[0]].Size };
+                            for (int c = 0; c < pair.Value.Count; c++) group.Copies.Add(BuildCopy(entries[pair.Value[c]]));
+                            group.Copies.Sort(delegate (DupCopy x, DupCopy y)
+                            {
+                                return string.Compare(x.Path, y.Path, StringComparison.OrdinalIgnoreCase);
+                            });
+                            confirmed.Add(group);
+                        }
+
+                        if (confirmed.Count == 0) return;
+                        lock (DupesGate) { run.Groups.AddRange(confirmed); }
+                    });
+                }
+                catch (Exception error)
+                {
+                    Log("Duplicate full pass stopped: " + error.Message);
+                }
+
+                if (run.Cancel) { FinishDupes(run, "cancelled", null); return; }
+
+                var groups = new List<DupGroup>();
+                lock (DupesGate) groups.AddRange(run.Groups);
+
+                groups.Sort(delegate (DupGroup a, DupGroup b)
+                {
+                    int bySpace = b.Reclaimable.CompareTo(a.Reclaimable);
+                    return bySpace != 0 ? bySpace : b.Size.CompareTo(a.Size);
+                });
+
+                Log("Duplicates: " + groups.Count + " groups from " + entries.Count + " files (" +
+                    fullHashed + " fully hashed), " + Interlocked.Read(ref run.BytesRead) + " bytes read in " +
+                    (long)(DateTime.UtcNow - run.StartedAt).TotalMilliseconds + " ms");
+                FinishDupes(run, "done", groups);
+            }
+            catch (Exception error)
+            {
+                Log("Duplicate check failed: " + error.Message);
+                run.Error = error.Message;
+                FinishDupes(run, "error", null);
+            }
+        }
+
+        private static void FinishDupes(DupesRun run, string state, List<DupGroup> groups)
+        {
+            run.ElapsedMs = (long)(DateTime.UtcNow - run.StartedAt).TotalMilliseconds;
+            lock (DupesGate)
+            {
+                if (groups != null) run.Groups = groups;
+                else if (run.PreviousGroups != null) run.Groups = run.PreviousGroups;
+                run.State = state;
+            }
+        }
+
+        private static string PrefixHash(DupEntry entry, DupesRun run)
+        {
+            try
+            {
+                if (!WaitForScan(run)) return null;
+
+                var info = new FileInfo(entry.Path);
+                if (!info.Exists) { Interlocked.Increment(ref run.Skipped); return null; }
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0) { Interlocked.Increment(ref run.Skipped); return null; }
+
+                int chunk = (int)Math.Min(DupePrefixBytes, entry.Size);
+                if (chunk <= 0) { Interlocked.Increment(ref run.Skipped); return null; }
+
+                // Same-size files often share the first 64 KB (headers, zero padding, game archives).
+                // Sampling the middle and the tail too means those only get a full read when they
+                // really might be identical; the full hash still decides what goes in a group.
+                var offsets = new long[]
+                {
+                    0,
+                    Math.Max(0, entry.Size / 2 - chunk / 2),
+                    Math.Max(0, entry.Size - chunk),
+                };
+                var buffer = new byte[chunk];
+
+                using (var file = new FileStream(entry.Path, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete, 4096, FileOptions.SequentialScan))
+                using (var sha = SHA256.Create())
+                {
+                    for (int i = 0; i < offsets.Length; i++)
+                    {
+                        if (!WaitForScan(run)) return null;
+                        file.Seek(offsets[i], SeekOrigin.Begin);
+
+                        int got = 0;
+                        while (got < chunk)
+                        {
+                            if (run.Cancel) return null;
+                            int read = file.Read(buffer, got, chunk - got);
+                            if (read <= 0) break;
+                            got += read;
+                            Interlocked.Add(ref run.BytesRead, read);
+                        }
+
+                        if (got < chunk)
+                        {
+                            // Shorter than the scan recorded, so it is not the file that was indexed.
+                            Interlocked.Increment(ref run.Skipped);
+                            return null;
+                        }
+                        sha.TransformBlock(buffer, 0, chunk, buffer, 0);
+                    }
+
+                    sha.TransformFinalBlock(new byte[0], 0, 0);
+                    Interlocked.Increment(ref run.Checked);
+                    return HexOf(sha.Hash);
+                }
+            }
+            catch
+            {
+                Interlocked.Increment(ref run.Skipped);
+                return null;
+            }
+        }
+
+        private static string FullHash(DupEntry entry, DupesRun run)
+        {
+            try
+            {
+                if (!WaitForScan(run)) return null;
+
+                var info = new FileInfo(entry.Path);
+                if (!info.Exists) { Interlocked.Increment(ref run.Skipped); return null; }
+                if ((info.Attributes & FileAttributes.ReparsePoint) != 0) { Interlocked.Increment(ref run.Skipped); return null; }
+
+                using (var file = new FileStream(entry.Path, FileMode.Open, FileAccess.Read,
+                    FileShare.ReadWrite | FileShare.Delete, DupeBufferBytes, FileOptions.SequentialScan))
+                using (var sha = SHA256.Create())
+                {
+                    var buffer = new byte[DupeBufferBytes];
+                    long total = 0;
+                    while (true)
+                    {
+                        if (!WaitForScan(run)) return null;
+                        int read = file.Read(buffer, 0, buffer.Length);
+                        if (read <= 0) break;
+                        sha.TransformBlock(buffer, 0, read, buffer, 0);
+                        total += read;
+                        Interlocked.Add(ref run.BytesRead, read);
+                    }
+                    sha.TransformFinalBlock(new byte[0], 0, 0);
+                    if (total != entry.Size) { Interlocked.Increment(ref run.Skipped); return null; }
+                    return HexOf(sha.Hash);
+                }
+            }
+            catch
+            {
+                Interlocked.Increment(ref run.Skipped);
+                return null;
+            }
+        }
+
+        private static string HexOf(byte[] bytes)
+        {
+            var text = new StringBuilder(bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++) text.Append(bytes[i].ToString("x2", CultureInfo.InvariantCulture));
+            return text.ToString();
+        }
+
+        private static DupCopy BuildCopy(DupEntry entry)
+        {
+            long mtime = 0;
+            int risk = RiskNone;
+            string why = string.Empty;
+
+            try
+            {
+                var info = new FileInfo(entry.Path);
+                if (info.Exists)
+                {
+                    mtime = (long)(info.LastWriteTimeUtc - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                }
+            }
+            catch
+            {
+            }
+
+            FileRisk(entry.Path, Path.GetFileName(entry.Path), out risk, out why);
+            return new DupCopy { Path = entry.Path, Mtime = mtime, Risk = risk, Why = why };
+        }
+
+        /// <summary>Uses the scan already in memory: no second walk of the drive.</summary>
+        private static void CollectIndexed(ScanSession session, List<DupEntry> entries, long min, DupesRun run)
+        {
+            FileHit[] index = session.Index;
+            if (index == null) return;
+
+            int count = 0;
+            for (int i = 0; i < index.Length; i++)
+            {
+                if (index[i].Size < min || index[i].Size <= 0) continue;
+                count++;
+            }
+            if (count == 0) return;
+
+            var sizes = new long[count];
+            var ids = new int[count];
+            int at = 0;
+            for (int i = 0; i < index.Length; i++)
+            {
+                if (index[i].Size < min || index[i].Size <= 0) continue;
+                sizes[at] = index[i].Size;
+                ids[at] = i;
+                at++;
+            }
+            Array.Sort(sizes, ids);
+
+            // Paths are only worth building for files whose size another file shares.
+            for (int start = 0; start < count; )
+            {
+                int end = start + 1;
+                while (end < count && sizes[end] == sizes[start]) end++;
+                if (end - start >= 2)
+                {
+                    for (int i = start; i < end; i++)
+                    {
+                        if (run.Cancel) return;
+                        FileHit hit = index[ids[i]];
+                        string folder = session.PathOf(hit.Parent);
+                        entries.Add(new DupEntry { Path = JoinPath(folder, hit.Name), Size = hit.Size });
+                    }
+                }
+                start = end;
+            }
+        }
+
+        /// <summary>Fallback for a drive that has not been scanned yet.</summary>
+        private static void CollectWalk(string root, List<DupEntry> entries, long min, DupesRun run)
+        {
+            var pending = new Stack<string>();
+            pending.Push(root);
+
+            while (pending.Count > 0)
+            {
+                if (run.Cancel) return;
+                string dir = pending.Pop();
+                string pattern = dir.EndsWith("\\", StringComparison.Ordinal) ? dir + "*" : dir + "\\*";
+                Win32FindData data;
+                IntPtr handle = OpenFind(pattern, out data);
+                if (handle == InvalidHandle || handle == IntPtr.Zero) continue;
+
+                try
+                {
+                    do
+                    {
+                        if (run.Cancel) return;
+                        string name = data.FileName;
+                        if (name == "." || name == "..") continue;
+                        uint attributes = data.FileAttributes;
+                        if ((attributes & FileAttributeReparsePoint) != 0) continue;
+                        if ((attributes & FileAttributeDirectory) != 0)
+                        {
+                            pending.Push(Path.Combine(dir, name));
+                            continue;
+                        }
+
+                        long size = ((long)data.SizeHigh << 32) | data.SizeLow;
+                        if (size < min || size <= 0) continue;
+                        entries.Add(new DupEntry { Path = Path.Combine(dir, name), Size = size });
+                    }
+                    while (FindNextFileW(handle, out data));
+                }
+                finally
+                {
+                    FindClose(handle);
+                }
+            }
+
+            entries.Sort(delegate (DupEntry a, DupEntry b) { return a.Size.CompareTo(b.Size); });
+            int write = 0;
+            for (int read = 0; read < entries.Count; )
+            {
+                int last = read + 1;
+                while (last < entries.Count && entries[last].Size == entries[read].Size) last++;
+                if (last - read >= 2)
+                {
+                    for (int i = read; i < last; i++) entries[write++] = entries[i];
+                }
+                read = last;
+            }
+            if (write < entries.Count) entries.RemoveRange(write, entries.Count - write);
+        }
+
+        private static string DupesProgressJson()
+        {
+            DupesRun run = _dupes;
+            if (run == null) return "{\"state\":\"idle\"}";
+
+            long groups;
+            long files;
+            long reclaimable;
+            DupesTotals(run, out groups, out files, out reclaimable);
+
+            long elapsed = run.State == "running"
+                ? (long)(DateTime.UtcNow - run.StartedAt).TotalMilliseconds
+                : run.ElapsedMs;
+
+            var json = new StringBuilder(320);
+            json.Append("{\"state\":\"").Append(run.State).Append('"')
+                .Append(",\"drive\":\"").Append(Esc(run.Drive)).Append('"')
+                .Append(",\"min\":").Append(run.Min)
+                .Append(",\"checked\":").Append(Interlocked.Read(ref run.Checked))
+                .Append(",\"candidates\":").Append(run.Candidates)
+                .Append(",\"bytesRead\":").Append(Interlocked.Read(ref run.BytesRead))
+                .Append(",\"skipped\":").Append(Interlocked.Read(ref run.Skipped))
+                .Append(",\"paused\":").Append(_scanActive ? "true" : "false")
+                .Append(",\"elapsedMs\":").Append(elapsed)
+                .Append(",\"groups\":").Append(groups)
+                .Append(",\"files\":").Append(files)
+                .Append(",\"reclaimable\":").Append(reclaimable)
+                .Append(",\"error\":\"").Append(Esc(run.Error)).Append("\"}");
+            return json.ToString();
+        }
+
+        private static string DupesResultJson()
+        {
+            DupesRun run = _dupes;
+            if (run == null) return "{\"state\":\"idle\"}";
+
+            List<DupGroup> groups;
+            lock (DupesGate) groups = new List<DupGroup>(run.Groups);
+
+            long files = 0;
+            long reclaimable = 0;
+            var json = new StringBuilder(65536);
+            json.Append("{\"state\":\"").Append(run.State).Append('"')
+                .Append(",\"drive\":\"").Append(Esc(run.Drive)).Append('"')
+                .Append(",\"min\":").Append(run.Min)
+                .Append(",\"checked\":").Append(Interlocked.Read(ref run.Checked))
+                .Append(",\"candidates\":").Append(run.Candidates)
+                .Append(",\"bytesRead\":").Append(Interlocked.Read(ref run.BytesRead))
+                .Append(",\"skipped\":").Append(Interlocked.Read(ref run.Skipped))
+                .Append(",\"elapsedMs\":").Append(run.ElapsedMs)
+                .Append(",\"groups\":[");
+
+            for (int i = 0; i < groups.Count; i++)
+            {
+                DupGroup group = groups[i];
+                files += group.Copies.Count;
+                reclaimable += group.Reclaimable;
+
+                if (i > 0) json.Append(',');
+                json.Append("{\"id\":\"").Append(group.Id).Append('"')
+                    .Append(",\"size\":").Append(group.Size)
+                    .Append(",\"reclaimable\":").Append(group.Reclaimable)
+                    .Append(",\"copies\":[");
+
+                for (int c = 0; c < group.Copies.Count; c++)
+                {
+                    DupCopy copy = group.Copies[c];
+                    if (c > 0) json.Append(',');
+                    json.Append("{\"path\":\"").Append(Esc(copy.Path)).Append('"')
+                        .Append(",\"mtime\":").Append(copy.Mtime)
+                        .Append(",\"risk\":\"").Append(RiskName(copy.Risk)).Append('"')
+                        .Append(",\"why\":\"").Append(Esc(copy.Why)).Append("\"}");
+                }
+
+                json.Append("]}");
+            }
+
+            json.Append("],\"files\":").Append(files)
+                .Append(",\"reclaimable\":").Append(reclaimable).Append('}');
+            return json.ToString();
+        }
+
+        private static void HandleDupesDelete(NetworkStream stream, string path)
+        {
+            string single = QueryValue(path, "path");
+            string groupId = QueryValue(path, "group");
+            string keep = QueryValue(path, "keep");
+            bool recycle = QueryValue(path, "recycle") == "1";
+
+            DupesRun run = _dupes;
+            // A cancelled re-run keeps the previous results, and those are still safe to clean up.
+            if (run == null || (run.State != "done" && run.State != "cancelled"))
+            {
+                WriteJson(stream, "409 Conflict", "{\"error\":\"Run the duplicate check first\"}");
+                return;
+            }
+
+            var targets = new List<string>();
+            DupGroup group = null;
+
+            lock (DupesGate)
+            {
+                if (!string.IsNullOrEmpty(groupId))
+                {
+                    for (int i = 0; i < run.Groups.Count && group == null; i++)
+                    {
+                        if (string.Equals(run.Groups[i].Id, groupId, StringComparison.OrdinalIgnoreCase)) group = run.Groups[i];
+                    }
+                }
+                else if (!string.IsNullOrEmpty(single))
+                {
+                    for (int i = 0; i < run.Groups.Count && group == null; i++)
+                    {
+                        for (int c = 0; c < run.Groups[i].Copies.Count; c++)
+                        {
+                            if (!string.Equals(run.Groups[i].Copies[c].Path, single, StringComparison.OrdinalIgnoreCase)) continue;
+                            group = run.Groups[i];
+                            break;
+                        }
+                    }
+                }
+
+                if (group == null)
+                {
+                    WriteJson(stream, "404 Not Found", "{\"error\":\"That group is gone - run the check again\"}");
+                    return;
+                }
+
+                if (!string.IsNullOrEmpty(single))
+                {
+                    bool known = false;
+                    for (int c = 0; c < group.Copies.Count; c++)
+                    {
+                        if (string.Equals(group.Copies[c].Path, single, StringComparison.OrdinalIgnoreCase)) known = true;
+                    }
+                    if (!known)
+                    {
+                        WriteJson(stream, "404 Not Found", "{\"error\":\"That copy is not in this group\"}");
+                        return;
+                    }
+                    targets.Add(single);
+                }
+                else
+                {
+                    for (int c = 0; c < group.Copies.Count; c++)
+                    {
+                        DupCopy copy = group.Copies[c];
+                        if (!string.IsNullOrEmpty(keep) && string.Equals(copy.Path, keep, StringComparison.OrdinalIgnoreCase)) continue;
+                        targets.Add(copy.Path);
+                    }
+                }
+
+                if (targets.Count == 0)
+                {
+                    WriteJson(stream, "400 Bad Request", "{\"error\":\"Nothing to delete - that is the only copy\"}");
+                    return;
+                }
+            }
+
+            var deleted = new List<string>();
+            var problems = new List<string[]>();
+            long freed = 0;
+
+            for (int i = 0; i < targets.Count; i++)
+            {
+                string target = targets[i];
+                try
+                {
+                    var info = new FileInfo(target);
+                    if (!info.Exists) throw new IOException("It is already gone");
+                    long size = info.Length;
+
+                    if (recycle)
+                    {
+                        string problem = ShellDelete(target);
+                        if (problem != null) throw new IOException(problem);
+                    }
+                    else
+                    {
+                        File.SetAttributes(target, FileAttributes.Normal);
+                        File.Delete(target);
+                    }
+
+                    freed += size;
+                    deleted.Add(target);
+                }
+                catch (Exception error)
+                {
+                    problems.Add(new[] { target, error.Message });
+                }
+            }
+
+            long groups;
+            long files;
+            long reclaimable;
+            lock (DupesGate)
+            {
+                for (int i = 0; i < run.Groups.Count; i++)
+                {
+                    List<DupCopy> copies = run.Groups[i].Copies;
+                    for (int c = copies.Count - 1; c >= 0; c--)
+                    {
+                        bool gone = false;
+                        for (int d = 0; d < deleted.Count; d++)
+                        {
+                            if (string.Equals(copies[c].Path, deleted[d], StringComparison.OrdinalIgnoreCase)) gone = true;
+                        }
+                        if (gone) copies.RemoveAt(c);
+                    }
+                }
+                run.Groups.RemoveAll(delegate (DupGroup candidate) { return candidate.Copies.Count < 2; });
+                DupesTotalsLocked(run, out groups, out files, out reclaimable);
+            }
+
+            Log("Duplicate cleanup: " + deleted.Count + " deleted, " + problems.Count + " skipped, " + freed + " bytes");
+
+            var json = new StringBuilder(512);
+            json.Append("{\"deleted\":[");
+            for (int i = 0; i < deleted.Count; i++)
+            {
+                if (i > 0) json.Append(',');
+                json.Append('"').Append(Esc(deleted[i])).Append('"');
+            }
+            json.Append("],\"skipped\":[");
+            for (int i = 0; i < problems.Count; i++)
+            {
+                if (i > 0) json.Append(',');
+                json.Append("{\"path\":\"").Append(Esc(problems[i][0]))
+                    .Append("\",\"error\":\"").Append(Esc(problems[i][1])).Append("\"}");
+            }
+            json.Append("],\"freed\":").Append(freed)
+                .Append(",\"groups\":").Append(groups)
+                .Append(",\"files\":").Append(files)
+                .Append(",\"reclaimable\":").Append(reclaimable).Append('}');
+            WriteJson(stream, "200 OK", json.ToString());
+        }
+
+        private static void DupesTotalsLocked(DupesRun run, out long groups, out long files, out long reclaimable)
+        {
+            groups = run.Groups.Count;
+            files = 0;
+            reclaimable = 0;
+            for (int i = 0; i < run.Groups.Count; i++)
+            {
+                files += run.Groups[i].Copies.Count;
+                reclaimable += run.Groups[i].Reclaimable;
+            }
+        }
+
+        private static void DupesTotals(DupesRun run, out long groups, out long files, out long reclaimable)
+        {
+            lock (DupesGate) DupesTotalsLocked(run, out groups, out files, out reclaimable);
         }
 
         /* --------------------------------------------------------------- recycle -- */

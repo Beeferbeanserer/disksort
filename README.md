@@ -92,7 +92,31 @@ rights the app still works, it just walks the folders instead.
 
 Both paths produce the same tree. If the table cannot be read or looks wrong — a small sanity check
 compares the totals with the volume's used space — the app falls back to the normal walk and says so
-in the log. Sparse system files such as `$BadClus` are left out, as every other disk tool does.
+in the log. Records whose name or data is split across MFT extension records are merged back before
+the tree is built, and a file's size always comes from its unnamed `$DATA` stream, so heavily
+fragmented files (`pagefile.sys`, partial downloads) and files with alternate data streams are
+counted at their real size. Sparse system files such as `$BadClus` are left out, as every other
+disk tool does.
+
+## Duplicates
+
+The **Duplicates** tab compares file contents, not names, and works from the scan already in
+memory — the drive is only walked again if it has not been scanned yet. It is read-only until you
+delete something.
+
+Files are grouped by size first, so a file with no same-size twin is never opened. Every candidate is
+sampled at its start, middle and end (64 KB each), and only files whose samples all match get a full
+SHA-256 read, so a group is never reported on a sample alone. 0-byte files are ignored, and unreadable,
+vanished and reparse-point files are skipped instead of breaking the run. Hashing runs on background
+threads with live progress and a Cancel button, groups appear as soon as they are confirmed, and
+cancelling leaves everything untouched. Hashing pauses while a folder scan is running so the scan keeps
+its speed.
+
+The minimum size is 1 MB by default (100 KB, 1 MB, 10 MB, 100 MB or all), with file-type, folder and
+path filters on the results. Groups are ordered by reclaimable space — `size × (copies − 1)` — and
+the first copy in each group is kept. Deleting one copy, or every copy but the kept one, uses the same
+Recycle Bin setting and the same Windows/game warnings as the rest of the app; files in use are
+skipped and the group and totals update in place, without a rescan.
 
 ## Development
 

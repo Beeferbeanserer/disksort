@@ -54,6 +54,19 @@
             <span>Scan</span>
           </button>
 
+          <button class="nav-item" id="navDupes" type="button">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect x="8.5" y="3.5" width="11" height="13.5" rx="2" stroke="currentColor" stroke-width="1.7" />
+              <path
+                d="M15.5 20.5H7A2.5 2.5 0 0 1 4.5 18V7.5"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+              />
+            </svg>
+            <span>Duplicates</span>
+          </button>
+
           <button class="nav-item" id="navTemp" type="button">
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path
@@ -251,6 +264,59 @@
           </aside>
         </section>
 
+        <section id="dupesSection" class="content" hidden aria-labelledby="dupesTitle">
+          <div class="table-card">
+            <div class="table-head">
+              <div class="table-title">
+                <h1 id="dupesTitle">Duplicates</h1>
+                <p class="sub" id="dupesSub">Identical files, biggest waste first</p>
+              </div>
+              <div class="tools">
+                <select id="dupesMin" aria-label="Smallest file to check">
+                  <option value="102400">100 KB and up</option>
+                  <option value="1048576" selected>1 MB and up</option>
+                  <option value="10485760">10 MB and up</option>
+                  <option value="104857600">100 MB and up</option>
+                  <option value="0">All files</option>
+                </select>
+                <button id="dupesCancel" class="ghost" type="button" hidden>Cancel</button>
+                <button id="dupesStart" class="primary" type="button">Find duplicates</button>
+              </div>
+            </div>
+
+            <div id="dupesProgress" class="panel progress dupes-progress" hidden aria-live="polite">
+              <div class="progress-copy">
+                <div class="eyebrow">Checking file contents</div>
+                <div class="progress-numbers">
+                  <strong id="dpFiles">0</strong>
+                  <span class="sep"></span>
+                  <span id="dpBytes">0 B</span>
+                  <span class="sep"></span>
+                  <span id="dpElapsed">0s</span>
+                </div>
+                <p class="hint" id="dpNote">Grouping files by size…</p>
+              </div>
+              <div class="shimmer"><span></span></div>
+            </div>
+
+            <div id="dupesSummary" class="dupes-summary" hidden></div>
+
+            <div id="dupesFilters" class="dupes-filters" hidden>
+              <select id="dupesType" aria-label="File type"></select>
+              <select id="dupesFolder" aria-label="Folder"></select>
+              <div class="search">
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                  <circle cx="11" cy="11" r="6.5" stroke="currentColor" stroke-width="1.8" />
+                  <path d="M16 16l4 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+                </svg>
+                <input id="dupesQuery" type="search" placeholder="Search paths" aria-label="Search duplicate paths" />
+              </div>
+            </div>
+
+            <div id="dupesGroups" class="dupes-groups"></div>
+          </div>
+        </section>
+
         <section id="tempSection" class="content" hidden aria-labelledby="tempTitle">
           <div class="table-card">
             <div class="table-head">
@@ -393,6 +459,33 @@
         <div class="delete-actions">
           <button id="cancelDelete" class="ghost" type="button">Cancel</button>
           <button id="confirmDelete" class="danger" type="button">Delete</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="dupeDeleteModal" class="modal" hidden>
+      <div class="modal-backdrop" data-close-dupe></div>
+      <div class="modal-card delete-card" role="dialog" aria-modal="true" aria-labelledby="dupeDeleteTitle">
+        <h2 id="dupeDeleteTitle">Delete copies</h2>
+        <p id="dupeDeletePath" class="delete-path"></p>
+        <p id="dupeDeleteMeta" class="delete-meta"></p>
+        <div id="dupeDeleteWarning" class="warning-box" hidden>
+          <svg class="warning-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M12 3.6 21 19.5H3L12 3.6Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            <path d="M12 9.4v4.3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+            <circle cx="12" cy="16.4" r="1" fill="currentColor" />
+          </svg>
+          <div>
+            <strong id="dupeDeleteWarningTitle"></strong>
+            <span id="dupeDeleteWarningText"></span>
+          </div>
+        </div>
+        <p class="delete-note" id="dupeDeleteNote">
+          It moves to the Recycle Bin — empty the Bin to actually free the space.
+        </p>
+        <div class="delete-actions">
+          <button id="cancelDupeDelete" class="ghost" type="button">Cancel</button>
+          <button id="confirmDupeDelete" class="danger" type="button">Move to Bin</button>
         </div>
       </div>
     </div>
